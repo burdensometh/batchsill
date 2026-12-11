@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use crate::batching::Engine;
+use crate::batching::{Engine, RecoveryReport};
 use crate::model::Revision;
 use crate::ops::{Quantiles, TierSnapshot};
 
@@ -154,6 +154,21 @@ pub(super) fn recovery(writer: &mut impl Write, engine: &Engine) -> io::Result<(
         state.tail.name(),
         state.tail.discarded_bytes(),
     )
+}
+
+pub(super) fn recovered(writer: &mut impl Write, report: &RecoveryReport) -> io::Result<()> {
+    let state = report.recovery;
+    writeln!(
+        writer,
+        "RECOVERED\tgroups={}\twatermark={}\tend={}\tscanned={}\ttail={}\tdiscarded={}",
+        state.groups,
+        state.watermark,
+        state.end,
+        state.scanned_len,
+        state.tail.name(),
+        state.tail.discarded_bytes(),
+    )?;
+    writeln!(writer, "CAUSE\t{}", literal(&report.previous_failure))
 }
 
 pub(super) fn fault(writer: &mut impl Write, engine: &Engine) -> io::Result<()> {

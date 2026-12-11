@@ -72,6 +72,17 @@ impl Queue {
         }
     }
 
+    /// Reopen admission after an in-process journal recovery. Every inflight
+    /// request has already received a terminal outcome and the queue itself was
+    /// drained, so only the fatal/closed flags need clearing.
+    pub fn reset(&mut self) {
+        debug_assert!(self.queue.is_empty() && self.inflight.is_empty());
+        debug_assert_eq!(self.seats, 0);
+        debug_assert_eq!(self.bytes, 0);
+        self.closed = false;
+        self.fatal = None;
+    }
+
     pub fn replace_policy(&mut self, expected: u64, policy: Policy) -> Result<Revision, String> {
         let policy = policy.validate()?;
         if self.revision.generation != expected {

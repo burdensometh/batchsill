@@ -11,7 +11,6 @@ use crate::ops::{Faults, Monitor};
 
 use super::queue::{Queue, QueueSnapshot, Waiter};
 use super::worker;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub policy: Policy,
@@ -101,7 +100,48 @@ pub struct Engine {
     pub(super) catalog: Catalog,
     pub(super) monitor: Monitor,
     pub(super) faults: Faults,
+    pub(super) worker: Mutex<WorkerSlot>,
     config: Config,
+}
+
+/// The commit worker thread while it runs, or the journal it returned after
+/// exiting. The journal (and therefore the WAL descriptor and writer lock)
+/// stays inside the process for the lifetime of the engine.
+pub(super) enum WorkerSlot {
+    Running(JoinHandle<journal::Journal>),
+    Parked(Option<journal::Journal>),
+}
+
+impl WorkerSlot {
+    fn take_journal(&mut self) -> journal::Journal {
+        match std::mem::replace(self, WorkerSlot::Parked(None)) {
+            WorkerSlot::Running(handle) => handle
+                .join()
+                .expect("commit worker panicked while handing back the journal"),
+            WorkerSlot::Parked(Some(journal)) => journal,
+            WorkerSlot::Parked(None) => unreachable!("worker slot parked without a journal"),
+        }
+    }
+}
+
+/// Spawn the commit worker and park its handle in the slot. Used only on the
+/// open path, where no slot lock is held.
+fn spawn_worker(engine: &Arc<Engine>, journal: journal::Journal) {
+    let handle = build_worker(engine, journal);
+    *engine.worker.lock().expect("worker slot lock") = WorkerSlot::Running(handle);
+}
+
+/// Build the worker thread without touching the slot lock, so recovery can
+/// install it while still holding that lock.
+fn build_worker(
+    engine: &Arc<Engine>,
+    journal: journal::Journal,
+) -> JoinHandle<journal::Journal> {
+    let worker_engine = Arc::clone(engine);
+    thread::Builder::new()
+        .name("batchsill-wal".into())
+        .spawn(move || worker::run(&worker_engine, journal))
+        .expect("start commit worker")
 }
 
 impl Engine {
@@ -215,6 +255,65 @@ impl Engine {
         self.queue.lock().expect("queue lock").closed = true;
         self.changed.notify_all();
     }
+
+    /// Whether the writer has stopped after a fatal I/O failure and is waiting
+    /// for an operator-issued recovery.
+    pub fn is_degraded(&self) -> bool {
+        self.queue.lock().expect("queue lock").fatal.is_some()
+    }
+
+    /// In-process recovery: re-scan the same WAL on the same descriptor, drop
+    /// any incomplete trailing frame, reset admission and restart the commit
+    /// worker. Published catalog views (including pinned snapshots) stay
+    /// available throughout because they are never touched here.
+    pub fn recover(self: &Arc<Self>) -> Result<RecoveryReport, String> {
+        let degraded = {
+            let queue = self.queue.lock().expect("queue lock");
+            queue.fatal.clone()
+        };
+        let Some(problem) = degraded else {
+            return Err("writer is healthy; recovery is only allowed after a failure".into());
+        };
+
+        let mut slot = self.worker.lock().expect("worker slot lock");
+        // Re-check under the worker lock so concurrent RECOVER calls cannot
+        // both reopen the journal.
+        if self.queue.lock().expect("queue lock").fatal.is_none() {
+            return Err("writer already recovered".into());
+        }
+        let journal = slot.take_journal();
+        let (journal, recovery) = journal.reopen(|group, _location| {
+            // A frame whose sync failed was never published in memory, even
+            // though its full bytes reached storage. Re-publish every retained
+            // frame the catalog does not yet cover — the same replay a fresh
+            // process performs. Frames already published are skipped by the
+            // catalog's contiguous-watermark check.
+            if self.catalog.view().watermark() < group.watermark() {
+                self.catalog.publish(group)?;
+            }
+            Ok(())
+        })?;
+
+        let mut queue = self.queue.lock().expect("queue lock");
+        queue.reset();
+        drop(queue);
+        self.monitor.reopening(recovery);
+        self.faults.reset();
+        // The slot lock is still held from above; build without re-locking.
+        *slot = WorkerSlot::Running(build_worker(self, journal));
+        drop(slot);
+        self.changed.notify_all();
+        Ok(RecoveryReport {
+            previous_failure: problem,
+            recovery,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecoveryReport {
+    pub previous_failure: String,
+    pub recovery: journal::Recovery,
 }
 
 pub enum Lookup {
@@ -226,7 +325,6 @@ pub enum Lookup {
 
 pub struct Runtime {
     engine: Arc<Engine>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Runtime {
@@ -240,29 +338,31 @@ impl Runtime {
             catalog,
             monitor: Monitor::new(recovery),
             faults: Faults::new(config.enable_faults),
+            worker: Mutex::new(WorkerSlot::Parked(None)),
             config,
         });
-        let worker_engine = Arc::clone(&engine);
-        let worker = thread::Builder::new()
-            .name("batchsill-wal".into())
-            .spawn(move || worker::run(&worker_engine, journal))
-            .map_err(|error| format!("start commit worker: {error}"))?;
-        Ok(Self {
-            engine,
-            worker: Some(worker),
-        })
+        spawn_worker(&engine, journal);
+        Ok(Self { engine })
     }
 
     pub fn engine(&self) -> Arc<Engine> {
         Arc::clone(&self.engine)
     }
 
-    pub fn close(mut self) -> Result<(), String> {
+    pub fn recover(&self) -> Result<RecoveryReport, String> {
+        self.engine.recover()
+    }
+
+    pub fn close(self) -> Result<(), String> {
         self.engine.close();
-        let worker = self.worker.take().expect("runtime owns worker");
-        worker
-            .join()
-            .map_err(|_| String::from("commit worker panicked"))?;
+        let mut slot = self
+            .engine
+            .worker
+            .lock()
+            .expect("worker slot lock");
+        // Park the journal so its file descriptor and writer lock release on
+        // drop after every queued request has settled.
+        let _journal = slot.take_journal();
         if let Some(fatal) = self.engine.queue_snapshot().fatal {
             return Err(fatal);
         }

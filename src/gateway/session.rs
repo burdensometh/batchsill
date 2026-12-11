@@ -16,7 +16,7 @@ pub(super) enum Port {
     Control,
 }
 
-pub(super) fn session(stream: TcpStream, engine: &Engine, port: Port) -> io::Result<()> {
+pub(super) fn session(stream: TcpStream, engine: &Arc<Engine>, port: Port) -> io::Result<()> {
     let mut reader = BufReader::new(&stream);
     let mut writer = BufWriter::new(&stream);
     let mut input = Vec::new();
@@ -49,7 +49,7 @@ pub(super) fn session(stream: TcpStream, engine: &Engine, port: Port) -> io::Res
 
 fn dispatch(
     writer: &mut impl Write,
-    engine: &Engine,
+    engine: &Arc<Engine>,
     port: Port,
     pin: &mut Option<Pin>,
     request: Request,
@@ -114,6 +114,7 @@ fn dispatch(
         Request::Groups { after, limit } => control::groups(writer, engine, after, limit)?,
         Request::Fault => control::fault(writer, engine)?,
         Request::SetPolicy { .. } | Request::Arm { .. } | Request::Release { .. }
+            | Request::Recover
             if matches!(port, Port::Data) =>
         {
             reply::error(
@@ -133,6 +134,10 @@ fn dispatch(
         Request::Release { generation } => match engine.faults().release(generation) {
             Ok(()) => writeln!(writer, "RELEASED\t{generation}")?,
             Err(message) => reply::error(writer, "FAULT", &message)?,
+        },
+        Request::Recover => match Engine::recover(engine) {
+            Ok(report) => control::recovered(writer, &report)?,
+            Err(message) => reply::error(writer, "RECOVER", &message)?,
         },
     }
     Ok(true)

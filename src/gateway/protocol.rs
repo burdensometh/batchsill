@@ -23,6 +23,7 @@ pub(super) enum Request {
     Fault,
     Arm { fault: Fault, hold: Duration },
     Release { generation: u64 },
+    Recover,
     Quit,
 }
 
@@ -103,9 +104,11 @@ impl Request {
                     },
                     "before_sync" => Fault::BeforeSync,
                     "after_sync" => Fault::AfterSync,
+                    "fail_write" => Fault::FailWrite,
+                    "fail_sync" => Fault::FailSync,
                     _ => {
                         return Err(
-                            "phase must be before_write, partial, before_sync or after_sync".into(),
+                            "phase must be before_write, partial, before_sync, after_sync, fail_write or fail_sync".into(),
                         )
                     }
                 };
@@ -115,6 +118,7 @@ impl Request {
             "RELEASE" => Self::Release {
                 generation: fields.number("fault generation")?,
             },
+            "RECOVER" => Self::Recover,
             "QUIT" => Self::Quit,
             _ => return Err(format!("unknown command {command}")),
         };

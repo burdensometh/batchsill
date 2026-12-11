@@ -102,7 +102,7 @@ struct State {
 pub struct Monitor {
     state: Mutex<State>,
     started: Instant,
-    recovery: Recovery,
+    recovery: Mutex<Recovery>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +135,7 @@ impl Monitor {
                 groups: VecDeque::with_capacity(SAMPLE_LIMIT),
             }),
             started: Instant::now(),
-            recovery,
+            recovery: Mutex::new(recovery),
         }
     }
 
@@ -200,6 +200,16 @@ impl Monitor {
         state.live = None;
     }
 
+    /// Adopt the coordinates from an in-process WAL recovery. Counters stay
+    /// cumulative for the lifetime of the process; the recovery block now
+    /// describes the retained WAL after the discarded tail.
+    pub fn reopening(&self, recovery: Recovery) {
+        let mut state = self.state.lock().expect("monitor lock");
+        state.live = None;
+        state.last_durable = recovery.watermark;
+        *self.recovery.lock().expect("recovery lock") = recovery;
+    }
+
     pub fn published(
         &self,
         location: GroupLocation,
@@ -227,7 +237,7 @@ impl Monitor {
         let state = self.state.lock().expect("monitor lock");
         MonitorSnapshot {
             uptime: self.started.elapsed(),
-            recovery: self.recovery,
+            recovery: self.recovery.lock().expect("recovery lock").clone(),
             ordinary: state.tiers[0].snapshot(),
             rush: state.tiers[1].snapshot(),
             written_bytes: state.written_bytes,

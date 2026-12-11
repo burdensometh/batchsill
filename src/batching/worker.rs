@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::journal::{Journal, JournalEvent};
 use crate::model::{Group, Receipt, Ticket, Tier};
-use crate::ops::{Fault, Gate, GroupTrace, Stage};
+use crate::ops::{FailPoint, Fault, Gate, GroupTrace, Stage};
 
 use super::engine::{Engine, Failure, Outcome};
 use super::queue::{Queued, Selection};
@@ -14,13 +14,18 @@ struct Batch {
     dispatched: Instant,
 }
 
-pub(super) fn run(engine: &Engine, mut journal: Journal) {
+/// Owns the journal while the writer runs. On a clean shutdown or a fatal I/O
+/// failure the journal is handed back so the same process can reopen it without
+/// releasing the file descriptor or the writer lock.
+pub(super) fn run(engine: &Engine, journal: Journal) -> Journal {
+    let mut journal = journal;
     while let Some(batch) = select(engine) {
         if let Err(problem) = commit(engine, &mut journal, &batch) {
             reject_remaining(engine, &batch, problem);
             break;
         }
     }
+    journal
 }
 
 fn select(engine: &Engine) -> Option<Batch> {
@@ -91,6 +96,20 @@ fn commit(engine: &Engine, journal: &mut Journal, batch: &Batch) -> Result<(), S
 
     let gate = engine.faults.consume(number);
     let cut = gate.and_then(|gate| gate.fault.cut());
+    let fail_point = gate.and_then(|gate| gate.fault.fail_point());
+    if let Some(gate) = gate {
+        if gate.fault == Fault::FailSync {
+            journal.fail_next_sync("synthetic WAL synchronization failure");
+        }
+    }
+    if matches!(fail_point, Some(FailPoint::Write)) {
+        engine.monitor.phase(Stage::Writing, view.watermark());
+        if let Some(gate) = gate {
+            engine.faults.finish(gate);
+        }
+        engine.monitor.abandoned(false);
+        return Err("synthetic write failure before any frame byte".into());
+    }
     let mut syncing = false;
     let append = journal.append(&group, cut, |event| {
         syncing = matches!(event, JournalEvent::BeforeSync { .. });

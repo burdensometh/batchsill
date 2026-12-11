@@ -9,6 +9,15 @@ pub enum Fault {
     Split { byte: usize },
     BeforeSync,
     AfterSync,
+    FailWrite,
+    FailSync,
+}
+
+/// A fault that makes the active group fail immediately instead of pausing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailPoint {
+    Write,
+    Sync,
 }
 
 impl Fault {
@@ -18,6 +27,8 @@ impl Fault {
             Self::Split { .. } => "partial",
             Self::BeforeSync => "before_sync",
             Self::AfterSync => "after_sync",
+            Self::FailWrite => "fail_write",
+            Self::FailSync => "fail_sync",
         }
     }
 
@@ -26,6 +37,18 @@ impl Fault {
             Self::Split { byte } => Some(byte),
             _ => None,
         }
+    }
+
+    pub fn fail_point(self) -> Option<FailPoint> {
+        match self {
+            Self::FailWrite => Some(FailPoint::Write),
+            Self::FailSync => Some(FailPoint::Sync),
+            _ => None,
+        }
+    }
+
+    pub fn is_failure(self) -> bool {
+        self.fail_point().is_some()
     }
 }
 
@@ -74,7 +97,11 @@ impl Faults {
         if !self.enabled {
             return Err("fault controls require an explicitly enabled synthetic service".into());
         }
-        if hold.is_zero() || hold > Duration::from_secs(60) {
+        if fault.is_failure() {
+            if hold > Duration::from_secs(60) {
+                return Err("fault hold must be at most 60000 ms".into());
+            }
+        } else if hold.is_zero() || hold > Duration::from_secs(60) {
             return Err("fault hold must be between 1 and 60000 ms".into());
         }
         if fault
@@ -165,5 +192,12 @@ impl Faults {
     pub fn observed(&self) -> (Option<Gate>, Option<Marker>) {
         let state = self.state.lock().expect("fault lock");
         (state.armed, state.active)
+    }
+
+    /// Drop any gate left behind by a failed group so a reopened writer starts clean.
+    pub fn reset(&self) {
+        let mut state = self.state.lock().expect("fault lock");
+        state.armed = None;
+        state.active = None;
     }
 }

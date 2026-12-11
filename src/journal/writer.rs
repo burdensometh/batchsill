@@ -1,11 +1,11 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::time::{Duration, Instant};
 
 use crate::model::Group;
 
 use super::format::encode;
-use super::reader::{GroupLocation, Recovery};
+use super::reader::{scan, GroupLocation, Recovery};
 
 pub struct Journal {
     file: File,
@@ -13,6 +13,10 @@ pub struct Journal {
     groups: u64,
     watermark: u64,
     end: u64,
+    /// Synthetic `sync_all` failure armed by the fault controller. The frame
+    /// bytes are already written when this is consumed, exactly like a real
+    /// fsync error.
+    sync_failure: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +51,46 @@ impl Journal {
             groups: recovery.groups,
             watermark: recovery.watermark,
             end: recovery.end,
+            sync_failure: None,
         }
+    }
+
+    /// Arm a one-shot failure for the next frame synchronization.
+    pub fn fail_next_sync(&mut self, message: impl Into<String>) {
+        self.sync_failure = Some(message.into());
+    }
+
+    /// Re-scan the same open WAL after a failed append. Any complete frame that
+    /// reached storage is replayed into the catalog, an incomplete trailing
+    /// frame is truncated and synced away, and the descriptor re-seeks to the
+    /// retained end. The process keeps the same file and writer lock.
+    pub fn reopen(
+        mut self,
+        mut replay: impl FnMut(&Group, GroupLocation) -> Result<(), String>,
+    ) -> Result<(Self, Recovery), String> {
+        let recovery = scan(&mut self.file, &mut replay)?;
+        if recovery.tail.discarded_bytes() != 0 {
+            self.file
+                .set_len(recovery.end)
+                .map_err(|error| format!("truncate incomplete group: {error}"))?;
+        }
+        self.file
+            .sync_all()
+            .map_err(|error| format!("sync recovered WAL: {error}"))?;
+        self.file
+            .seek(SeekFrom::Start(recovery.end))
+            .map_err(|error| format!("seek to append point: {error}"))?;
+        Ok((
+            Self {
+                file: self.file,
+                _lock: self._lock,
+                groups: recovery.groups,
+                watermark: recovery.watermark,
+                end: recovery.end,
+                sync_failure: None,
+            },
+            recovery,
+        ))
     }
 
     pub fn append(
@@ -83,6 +126,9 @@ impl Journal {
             self.write(&frame, location.start)?;
         }
         notify(JournalEvent::BeforeSync { location });
+        if let Some(failure) = self.sync_failure.take() {
+            return Err(format!("sync WAL at byte {end}: {failure}"));
+        }
 
         let start = Instant::now();
         self.file
