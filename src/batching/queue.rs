@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use crate::journal::GROUP_OVERHEAD;
 use crate::model::{Policy, Proposal, Revision, Ticket, Tier};
 
+use super::engine::SeatClass;
 use super::Outcome;
 
 pub(super) struct Waiter {
     pub tier: Tier,
+    pub class: SeatClass,
     pub accepted: Instant,
     pub reply: Sender<Outcome>,
 }
@@ -29,6 +31,10 @@ pub(super) struct Queue {
     pub queue: VecDeque<Queued>,
     pub inflight: HashMap<Ticket, Flight>,
     pub seats: usize,
+    pub ordinary_seats: usize,
+    pub rush_seats: usize,
+    pub seat_limit: usize,
+    pub rush_reserve: usize,
     pub bytes: usize,
     pub closed: bool,
     pub fatal: Option<String>,
@@ -44,6 +50,11 @@ pub struct QueueSnapshot {
     pub pending_bytes: usize,
     pub resident_bytes: usize,
     pub seated: usize,
+    pub ordinary_seated: usize,
+    pub rush_seated: usize,
+    pub seat_limit: usize,
+    pub rush_reserve: usize,
+    pub ordinary_capacity: usize,
     pub unique: usize,
     pub closed: bool,
     pub fatal: Option<String>,
@@ -57,7 +68,7 @@ pub(super) enum Selection {
 }
 
 impl Queue {
-    pub fn new(policy: Policy) -> Self {
+    pub fn new(policy: Policy, seat_limit: usize, rush_reserve: usize) -> Self {
         Self {
             revision: Revision {
                 generation: 1,
@@ -66,6 +77,10 @@ impl Queue {
             queue: VecDeque::new(),
             inflight: HashMap::new(),
             seats: 0,
+            ordinary_seats: 0,
+            rush_seats: 0,
+            seat_limit,
+            rush_reserve: rush_reserve.min(seat_limit),
             bytes: 0,
             closed: false,
             fatal: None,
@@ -90,6 +105,7 @@ impl Queue {
     pub fn insert(&mut self, proposal: Arc<Proposal>, waiter: Waiter) {
         self.bytes += proposal.encoded_len();
         self.seats += 1;
+        self.count_seat(waiter.class, 1);
         let received = waiter.accepted;
         self.inflight.insert(
             proposal.ticket().clone(),
@@ -106,17 +122,48 @@ impl Queue {
     }
 
     pub fn join(&mut self, ticket: &Ticket, waiter: Waiter) {
+        if !self.inflight.contains_key(ticket) {
+            return;
+        }
+        self.count_seat(waiter.class, 1);
+        self.seats += 1;
         if let Some(flight) = self.inflight.get_mut(ticket) {
             flight.waiters.push(waiter);
-            self.seats += 1;
         }
     }
 
     pub fn remove(&mut self, ticket: &Ticket) -> Option<Flight> {
         let flight = self.inflight.remove(ticket)?;
         self.seats -= flight.waiters.len();
+        for waiter in &flight.waiters {
+            self.count_seat(waiter.class, -1);
+        }
         self.bytes -= flight.proposal.encoded_len();
         Some(flight)
+    }
+
+    fn count_seat(&mut self, class: SeatClass, delta: isize) {
+        match class {
+            SeatClass::Ordinary => {
+                self.ordinary_seats = self.ordinary_seats.saturating_add_signed(delta);
+            }
+            SeatClass::Rush => {
+                self.rush_seats = self.rush_seats.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    pub fn reset_seat_accounting(&mut self) {
+        self.seats = 0;
+        self.ordinary_seats = 0;
+        self.rush_seats = 0;
+        self.bytes = 0;
+    }
+
+    /// Seats that ordinary admissions may occupy. The rush reserve is kept
+    /// out of this share so an ordinary fleet can never exhaust it.
+    pub fn ordinary_capacity(&self) -> usize {
+        self.seat_limit.saturating_sub(self.rush_reserve)
     }
 
     pub fn snapshot(&self, now: Instant) -> QueueSnapshot {
@@ -129,6 +176,11 @@ impl Queue {
             pending_bytes: 0,
             resident_bytes: self.bytes,
             seated: self.seats,
+            ordinary_seated: self.ordinary_seats,
+            rush_seated: self.rush_seats,
+            seat_limit: self.seat_limit,
+            rush_reserve: self.rush_reserve,
+            ordinary_capacity: self.ordinary_capacity(),
             unique: self.inflight.len(),
             closed: self.closed,
             fatal: self.fatal.clone(),

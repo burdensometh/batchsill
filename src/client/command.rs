@@ -1,4 +1,5 @@
 use std::io::{self, BufReader};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,8 +37,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
 const USAGE: &str = "batchsill serve DIRECTORY [--data ADDRESS] [--control ADDRESS] [--faults]
   [--ordinary-ms N] [--rush-ms N] [--group-items N] [--group-bytes N]
-  [--seats N] [--backlog-bytes N] [--pins N] [--idle-ms N]
-  [--data-sessions N] [--control-sessions N]
+  [--seats N] [--rush-seats N] [--backlog-bytes N] [--pins N] [--idle-ms N]
+  [--data-sessions N] [--control-sessions N] [--rush-sessions N]
+  [--rush-data ADDRESS|off] [--rush-port N]
+  (the rush lane defaults to 127.0.0.1:7412; RUSH_LISTEN announces its bound address)
 batchsill call ADDRESS COMMAND [FIELD ...]
 batchsill session ADDRESS < tab-delimited-commands
 batchsill inspect DIRECTORY [--from GROUP] [--through GROUP] [--ticket TICKET]
@@ -85,25 +88,63 @@ impl<I: Iterator<Item = String>> Arguments<I> {
 fn run_server<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(), String> {
     let root = PathBuf::from(args.required("store directory")?);
     let mut config = ServerConfig::default();
+    // The standalone binary enables the reserved rush ingress on the
+    // conventional third loopback port unless the operator opts out or
+    // points it elsewhere (including an ephemeral port with 0).
+    config.rush = Some(SocketAddr::from(([127, 0, 0, 1], 7412)));
     while let Some(option) = args.next() {
         match option.as_str() {
             "--data" => config.data = args.flag_arg(&option)?,
             "--control" => config.control = args.flag_arg(&option)?,
+            "--rush-data" | "--rush-address" | "--rush-listen" | "--rush" => {
+                let raw = args.required(&format!("address after {option}"))?;
+                config.rush = parse_rush_address(&raw)?;
+                config.rush_required = config.rush.is_some();
+            }
+            "--rush-port" => {
+                let port: u16 = args.flag_arg(&option)?;
+                config.rush = Some(SocketAddr::from(([127, 0, 0, 1], port)));
+                config.rush_required = true;
+            }
             "--faults" => config.engine.enable_faults = true,
             "--ordinary-ms" => config.engine.policy.ordinary_wait_ms = args.flag_arg(&option)?,
             "--rush-ms" => config.engine.policy.rush_wait_ms = args.flag_arg(&option)?,
             "--group-items" => config.engine.policy.group_items = args.flag_arg(&option)?,
             "--group-bytes" => config.engine.policy.group_bytes = args.flag_arg(&option)?,
             "--seats" => config.engine.seats = args.flag_arg(&option)?,
+            "--rush-seats" => config.engine.rush_seats = args.flag_arg(&option)?,
             "--backlog-bytes" => config.engine.backlog_bytes = args.flag_arg(&option)?,
             "--pins" => config.engine.pin_limit = args.flag_arg(&option)?,
             "--data-sessions" => config.data_sessions = args.flag_arg(&option)?,
             "--control-sessions" => config.control_sessions = args.flag_arg(&option)?,
+            "--rush-sessions" => config.rush_sessions = args.flag_arg(&option)?,
             "--idle-ms" => config.idle = Duration::from_millis(args.flag_arg(&option)?),
             _ => return Err(format!("unknown serve option {option}")),
         }
     }
     serve(&root, config)
+}
+
+fn parse_rush_address(raw: &str) -> Result<Option<SocketAddr>, String> {
+    match raw {
+        "off" | "none" | "disabled" | "-" => Ok(None),
+        _ => {
+            // Accept a bare port as 127.0.0.1:<port> for convenience.
+            let address = if raw.contains(':') {
+                raw.parse::<SocketAddr>()
+                    .map_err(|error| format!("invalid rush listener address {raw}: {error}"))?
+            } else {
+                let port: u16 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid rush listener port {raw}"))?;
+                SocketAddr::from(([127, 0, 0, 1], port))
+            };
+            if !address.ip().is_loopback() {
+                return Err("rush listener must use a loopback interface".into());
+            }
+            Ok(Some(address))
+        }
+    }
 }
 
 fn run_call<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(), String> {

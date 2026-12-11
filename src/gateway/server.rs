@@ -15,8 +15,15 @@ pub struct ServerConfig {
     pub engine: Config,
     pub data: SocketAddr,
     pub control: SocketAddr,
+    /// Reserved rush data listener. `None` disables the independent rush
+    /// connection lane.
+    pub rush: Option<SocketAddr>,
+    /// True when the rush address was supplied explicitly (a bind failure is
+    /// fatal); the binary's built-in default lane degrades to data+control.
+    pub rush_required: bool,
     pub data_sessions: usize,
     pub control_sessions: usize,
+    pub rush_sessions: usize,
     pub idle: Duration,
 }
 
@@ -26,8 +33,11 @@ impl Default for ServerConfig {
             engine: Config::default(),
             data: SocketAddr::from(([127, 0, 0, 1], 7410)),
             control: SocketAddr::from(([127, 0, 0, 1], 7411)),
+            rush: None,
+            rush_required: false,
             data_sessions: 64,
             control_sessions: 8,
+            rush_sessions: 8,
             idle: Duration::from_secs(120),
         }
     }
@@ -37,8 +47,14 @@ pub fn serve(root: &Path, config: ServerConfig) -> Result<(), String> {
     if !config.data.ip().is_loopback() || !config.control.ip().is_loopback() {
         return Err("both service listeners must use a loopback interface".into());
     }
+    if config.rush.is_some_and(|address| !address.ip().is_loopback()) {
+        return Err("the rush listener must use a loopback interface".into());
+    }
     if !(1..=256).contains(&config.data_sessions) || !(1..=32).contains(&config.control_sessions) {
         return Err("session limits must be 1–256 for data and 1–32 for control".into());
+    }
+    if !(1..=256).contains(&config.rush_sessions) {
+        return Err("rush session limit must be 1–256".into());
     }
     if config.idle.is_zero() || config.idle > Duration::from_secs(3_600) {
         return Err("idle timeout must be positive and at most one hour".into());
@@ -67,10 +83,51 @@ pub fn serve(root: &Path, config: ServerConfig) -> Result<(), String> {
         })
         .map_err(|error| format!("start control listener: {error}"))?;
 
+    // The rush lane owns an independent connection-permit pool. A saturated
+    // data listener can therefore never block a rush client's new connection.
+    // A bind failure here degrades to data+control only instead of taking the
+    // whole service down; the RUSH_LISTEN announcement is emitted only when
+    // the lane is actually serving.
+    let rush_address = match config.rush {
+        Some(address) => match bind(address, "rush") {
+            Ok(rush) => {
+                let local = rush.local_addr().map_err(|e| e.to_string())?;
+                let rush_engine = Arc::clone(&engine);
+                thread::Builder::new()
+                    .name("batchsill-rush".into())
+                    .spawn(move || {
+                        if let Err(error) = listen(
+                            rush,
+                            rush_engine,
+                            Port::Rush,
+                            config.rush_sessions,
+                            config.idle,
+                        ) {
+                            eprintln!("rush listener stopped: {error}");
+                        }
+                    })
+                    .map_err(|error| format!("start rush listener: {error}"))?;
+                Some(local)
+            }
+            Err(error) => {
+                if config.rush_required {
+                    return Err(error);
+                }
+                eprintln!("rush listener unavailable, continuing with data and control: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+    engine.set_rush_listener(rush_address, config.rush_sessions);
+
     println!(
         "LISTEN\t{data_address}\t{control_address}\t{}",
         std::process::id()
     );
+    if let Some(rush_address) = rush_address {
+        println!("RUSH_LISTEN\t{rush_address}\t{}", config.rush_sessions);
+    }
     io::stdout()
         .flush()
         .map_err(|error| format!("write readiness address: {error}"))?;

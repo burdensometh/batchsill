@@ -54,6 +54,20 @@ $BIN audit ./var/example --receipts client-a.tsv --receipts client-b.tsv --detai
 
 Use `--strict` on the audit when the input trace covers all successful submissions in the audited range. A WAL ticket without a corresponding observed receipt is counted as unobserved. A recorded success absent from the WAL or tied to different coordinates is an error in either mode.
 
+## Reserved rush admission under pressure
+
+Ordinary load can hold every data-listener connection and every request seat, so a rush request used to be rejected before it could queue. The service keeps two independent reservations for rush traffic:
+
+- **Connections:** the optional rush listener (`--rush-data 127.0.0.1:7412`, enabled by default on port 7412; `--rush-sessions` default 8) has its own session permit pool. Saturating `--data-sessions` data connections only makes new *data* connections fail with `ERR SESSION_LIMIT`; a rush client opens a fresh connection to the rush endpoint and is accepted. The startup line `RUSH_LISTEN address limit` announces the bound endpoint (with `:0` it carries the ephemeral port), and `STATUS` reports `rush_addr`/`rush_sessions`. The rush listener accepts only `tier=rush` submissions; an ordinary-tier request there gets `ERR PORT`, so the reserved entrance cannot carry ordinary traffic. Pass `--rush-data off` to disable the lane.
+- **Request seats:** `--seats` is the total waiter ceiling (default 128) and `--rush-seats` (default 16) is the rush reserve. New ordinary transactions may use only `seats - rush_seats` seats (`ord_capacity` in `STATUS`); when that share is full they receive `ERR BUSY`, while rush submissions still draw from the reserve. Rush may also use idle ordinary seats up to the total ceiling. The accounting is released only after the single WAL writer syncs and publishes the group, so both tiers still wait for real disk persistence. When the busy groups drain, the ordinary share is free again and ordinary submissions commit normally.
+
+Both lanes feed the same queue, the same FIFO group selection and the same checksummed, fsynced journal; the reservation changes admission quotas only, never durability or ordering guarantees. A deterministic end-to-end check of the saturation → rush acceptance → spoof rejection → release → ordinary recovery sequence (using the fault gate to hold a group before sync) is:
+
+```sh
+cargo build --locked --offline
+python3 scripts/rush_reserve.py target/debug/batchsill
+```
+
 ## Commit and recovery contract
 
 - `QUEUED` means the service reserved a request seat. Only an eventual `COMMITTED` or `REPLAY` row confirms a transaction. Each row includes the ticket, original tier, transaction sequence, group number and group watermark.
@@ -65,9 +79,10 @@ Use `--strict` on the audit when the input trace covers all successful submissio
 
 ## Local control and tests
 
-The TCP listeners accept only loopback addresses. Use a dedicated local namespace for controls. `SET_POLICY` takes the current generation and changes subsequent selections. Metrics are process-local and reset on reopen. Stages, recovered tails and policy fields are described in [Protocol](docs/protocol.md). Fault controls require `--faults` and only pause a selected group, allowing the operator to observe the old read view and either release the group or stop the synthetic service.
+The TCP listeners accept only loopback addresses (data, control and the reserved rush lane). Use a dedicated local namespace for controls. `SET_POLICY` takes the current generation and changes subsequent selections. Metrics are process-local and reset on reopen. Stages, recovered tails, seat reservation fields and policy fields are described in [Protocol](docs/protocol.md). Fault controls require `--faults` and only pause a selected group, allowing the operator to observe the old read view and either release the group or stop the synthetic service. The serve flags `--rush-data`, `--rush-sessions` and `--rush-seats` configure the reserved lane and its quotas.
 
 ```sh
 cargo test --locked --offline --all-targets
 python3 scripts/smoke.py target/debug/batchsill
+python3 scripts/rush_reserve.py target/debug/batchsill
 ```

@@ -194,6 +194,5 @@ fn reject_remaining(engine: &Engine, batch: &Batch, problem: String) {
             let _ = waiter.reply.send(outcome);
         }
     }
-    queue.seats = 0;
-    queue.bytes = 0;
+    queue.reset_seat_accounting();
 }

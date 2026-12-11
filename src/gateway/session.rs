@@ -2,8 +2,9 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use crate::batching::{Engine, Submission};
+use crate::batching::{Engine, SeatClass, Submission};
 use crate::catalog::{Pin, View};
+use crate::model::Tier;
 
 use super::control;
 use super::framing::{read_line, MAX_REQUEST_BYTES};
@@ -14,6 +15,9 @@ use super::reply;
 pub(super) enum Port {
     Data,
     Control,
+    /// Reserved rush ingress: independent connection permits and rush seat
+    /// share; only rush submissions are accepted here.
+    Rush,
 }
 
 pub(super) fn session(stream: TcpStream, engine: &Engine, port: Port) -> io::Result<()> {
@@ -67,9 +71,26 @@ fn dispatch(
                 "submit transactions through the data listener",
             )?;
         }
+        Request::Put(proposal) if matches!(port, Port::Rush)
+            && proposal.tier() != Tier::Rush =>
+        {
+            // The reserved entrance is bound to rush traffic: an ordinary
+            // client cannot relabel its way onto the rush connection and
+            // seat reserves through this listener.
+            reply::error(
+                writer,
+                "PORT",
+                "the rush listener accepts only tier=rush submissions",
+            )?;
+        }
         Request::Put(proposal) => {
             let ticket = proposal.ticket().clone();
-            match engine.submit(proposal) {
+            let submission = if matches!(port, Port::Rush) {
+                engine.submit_class(proposal, SeatClass::Rush)
+            } else {
+                engine.submit(proposal)
+            };
+            match submission {
                 Submission::Known(outcome) => reply::outcome(writer, outcome)?,
                 Submission::Pending(pending) => {
                     writeln!(writer, "QUEUED\t{ticket}")?;
@@ -114,7 +135,7 @@ fn dispatch(
         Request::Groups { after, limit } => control::groups(writer, engine, after, limit)?,
         Request::Fault => control::fault(writer, engine)?,
         Request::SetPolicy { .. } | Request::Arm { .. } | Request::Release { .. }
-            if matches!(port, Port::Data) =>
+            if !matches!(port, Port::Control) =>
         {
             reply::error(
                 writer,

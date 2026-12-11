@@ -10,6 +10,10 @@ pub(super) fn status(writer: &mut impl Write, engine: &Engine) -> io::Result<()>
     let queue = engine.queue_snapshot();
     let monitor = engine.monitor().snapshot();
     let size = engine.catalog().size();
+    let rush_addr = engine
+        .rush_listener()
+        .map_or_else(|| "-".to_string(), |address| address.to_string());
+    let rush_sessions = engine.rush_session_limit();
     let (stage, group, offset) = monitor.live.map_or(("-", 0, 0), |trace| {
         (trace.stage.name(), trace.group, trace.offset)
     });
@@ -22,7 +26,7 @@ pub(super) fn status(writer: &mut impl Write, engine: &Engine) -> io::Result<()>
     };
     writeln!(
         writer,
-        "STATUS\tpid={}\tuptime_ms={}\tmode={mode}\tgroup={}\twatermark={}\tdurable={}\tstage={stage}\tactive_group={group}\toffset={offset}\tqueued={}\tq_ordinary={}\tq_rush={}\toldest_ordinary_us={}\toldest_rush_us={}\twaiters={}\tinflight={}\tqueued_bytes={}\tresident_bytes={}\tpins={}\tkeys={}\ttickets={}\tsyncs={}\tpolicy={}",
+        "STATUS\tpid={}\tuptime_ms={}\tmode={mode}\tgroup={}\twatermark={}\tdurable={}\tstage={stage}\tactive_group={group}\toffset={offset}\tqueued={}\tq_ordinary={}\tq_rush={}\toldest_ordinary_us={}\toldest_rush_us={}\twaiters={}\tord_seated={}\trush_seated={}\tseat_limit={}\trush_reserve={}\tord_capacity={}\tinflight={}\tqueued_bytes={}\tresident_bytes={}\tpins={}\tkeys={}\ttickets={}\tsyncs={}\tpolicy={}\trush_addr={rush_addr}\trush_sessions={rush_sessions}",
         std::process::id(),
         monitor.uptime.as_millis(),
         size.group,
@@ -34,6 +38,11 @@ pub(super) fn status(writer: &mut impl Write, engine: &Engine) -> io::Result<()>
         queue.ordinary_oldest.as_micros(),
         queue.rush_oldest.as_micros(),
         queue.seated,
+        queue.ordinary_seated,
+        queue.rush_seated,
+        queue.seat_limit,
+        queue.rush_reserve,
+        queue.ordinary_capacity,
         queue.unique,
         queue.pending_bytes,
         queue.resident_bytes,
@@ -51,8 +60,9 @@ pub(super) fn metrics(writer: &mut impl Write, engine: &Engine) -> io::Result<()
     writeln!(writer, "METRICS\tpid={}", std::process::id())?;
     writeln!(
         writer,
-        "LIMITS\tseats={}\tresident_bytes={}\tpins={}",
+        "LIMITS\tseats={}\trush_seats={}\tresident_bytes={}\tpins={}",
         config.seats,
+        config.rush_seats,
         config.backlog_bytes,
         engine.catalog().pin_limit(),
     )?;
