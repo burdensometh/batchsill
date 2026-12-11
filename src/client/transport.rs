@@ -156,13 +156,25 @@ pub(super) struct Commit {
     pub sequence: u64,
     pub group: u64,
     pub watermark: u64,
+    pub digest: Option<u64>,
 }
 
 impl Commit {
     fn parse(response: &str, ticket: &str, seated: bool) -> Result<Self, String> {
         let fields: Vec<&str> = response.split('\t').collect();
+        if fields.first() == Some(&"ERR") {
+            return Err(format!("{ticket}: {response}"));
+        }
+        let digest = match fields.len() {
+            6 => None,
+            7 => Some(
+                crate::model::parse_content_digest(fields[6])
+                    .map_err(|error| format!("{error} for {ticket}"))?,
+            ),
+            _ => return Err(format!("unexpected receipt for {ticket}: {response}")),
+        };
         match fields.as_slice() {
-            [tag @ ("COMMITTED" | "REPLAY"), returned, "ordinary" | "rush", sequence, group, watermark] =>
+            [tag @ ("COMMITTED" | "REPLAY"), returned, "ordinary" | "rush", sequence, group, watermark, ..] =>
             {
                 if *returned != ticket {
                     return Err(format!("server returned ticket {returned} for {ticket}"));
@@ -179,9 +191,9 @@ impl Commit {
                     sequence,
                     group,
                     watermark,
+                    digest,
                 })
             }
-            ["ERR", ..] => Err(format!("{ticket}: {response}")),
             _ => Err(format!("unexpected receipt for {ticket}: {response}")),
         }
     }

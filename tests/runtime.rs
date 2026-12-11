@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use batchsill::batching::{Config, Failure, Lookup, Outcome, Runtime, Submission};
 use batchsill::catalog::Range;
-use batchsill::model::{Operation, Proposal, Ticket, Tier};
+use batchsill::model::{Group, Operation, Proposal, Receipt, Ticket, Tier};
 
 struct Store(PathBuf);
 
@@ -33,6 +33,103 @@ fn put(key: &[u8], value: &[u8]) -> Operation {
         key: key.to_vec(),
         value: value.to_vec(),
     }
+}
+
+fn delete(key: &[u8]) -> Operation {
+    Operation::Delete { key: key.to_vec() }
+}
+
+fn digest_of(proposal: Proposal) -> u64 {
+    let group = Group::new(1, 1, vec![std::sync::Arc::new(proposal)]).unwrap();
+    Receipt::for_entry(&group, &group.entries()[0]).digest
+}
+
+#[test]
+fn receipt_digest_separates_content_empty_values_and_deletes() {
+    let base = digest_of(proposal("t", Tier::Ordinary, vec![put(b"k", b"v")]));
+    assert_eq!(
+        base,
+        digest_of(proposal("t", Tier::Ordinary, vec![put(b"k", b"v")])),
+        "digest must be deterministic",
+    );
+    assert_eq!(
+        base,
+        digest_of(proposal("other-ticket", Tier::Rush, vec![put(b"k", b"v")])),
+        "ticket and tier are compared as receipt fields, not hashed",
+    );
+    assert_ne!(
+        base,
+        digest_of(proposal("t", Tier::Ordinary, vec![put(b"k", b"w")])),
+        "written content changes the digest",
+    );
+    assert_ne!(
+        digest_of(proposal("t", Tier::Ordinary, vec![put(b"k", b"")])),
+        digest_of(proposal("t", Tier::Ordinary, vec![delete(b"k")])),
+        "an empty value is not a delete",
+    );
+    assert_ne!(
+        digest_of(proposal(
+            "t",
+            Tier::Ordinary,
+            vec![put(b"a", b"1"), put(b"b", b"2")],
+        )),
+        digest_of(proposal(
+            "t",
+            Tier::Ordinary,
+            vec![put(b"b", b"2"), put(b"a", b"1")],
+        )),
+        "operation order is significant",
+    );
+}
+
+#[test]
+fn receipt_digest_survives_reopen_from_full_copy() {
+    let original = Store::new("copy-source");
+    let mut config = Config::default();
+    config.policy.group_items = 1;
+    let runtime = Runtime::open(&original.0, config).unwrap();
+    let engine = runtime.engine();
+    let request = proposal(
+        "kept",
+        Tier::Ordinary,
+        vec![put(b"live", b""), delete(b"gone")],
+    );
+    let Outcome::Committed {
+        receipt,
+        replay: false,
+    } = await_outcome(engine.submit(request.clone()))
+    else {
+        panic!("transaction did not commit");
+    };
+    assert_eq!(
+        engine.catalog().view().get(b"live").unwrap().bytes.as_ref(),
+        b"",
+        "an empty put stores an empty value, not a tombstone",
+    );
+    runtime.close().unwrap();
+
+    let copy = Store::new("copy-target");
+    fs::create_dir(&copy.0).unwrap();
+    for entry in fs::read_dir(&original.0).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), copy.0.join(entry.file_name())).unwrap();
+    }
+
+    let reopened = Runtime::open(&copy.0, config).unwrap();
+    let engine = reopened.engine();
+    let Lookup::Committed(record) = engine.record(&Ticket::new("kept").unwrap()) else {
+        panic!("receipt missing after reopen from a full copy");
+    };
+    assert_eq!(record.receipt, receipt);
+    assert_eq!(
+        await_outcome(engine.submit(request)),
+        Outcome::Committed {
+            receipt,
+            replay: true
+        },
+        "replayed receipt from the copy must match, digest included",
+    );
+    reopened.close().unwrap();
 }
 
 fn await_outcome(request: Submission) -> Outcome {

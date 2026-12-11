@@ -5,7 +5,7 @@ Send a newline-terminated ASCII request with tab-separated fields. The listener 
 | Request | Response |
 | --- | --- |
 | `PING` | `PONG 1` |
-| `SUBMIT ticket tier P:key:value D:key ...` | Optional `QUEUED ticket`, then `COMMITTED ticket original-tier sequence group watermark`, `REPLAY` with the same fields, or an error |
+| `SUBMIT ticket tier P:key:value D:key ...` | Optional `QUEUED ticket`, then `COMMITTED ticket original-tier sequence group watermark content-digest`, `REPLAY` with the same fields, or an error |
 | `TICKET ticket` | `COMMITTED` with stored receipt fields, or `TICKET pending`, `TICKET absent` or `TICKET indeterminate` |
 | `GET current|pinned key` | `VALUE watermark sequence value` or `MISSING watermark` |
 | `PIN` | `PINNED watermark group` |
@@ -24,6 +24,8 @@ Send a newline-terminated ASCII request with tab-separated fields. The listener 
 | `QUIT` | `BYE` |
 
 The wire also uses tabs in reply rows. All errors begin with `ERR`, a code, and one diagnostic. If a framed submission fails before any group begins, the worker uses `ABORTED` for requests still waiting in the queue. For the active group, I/O failure returns `UNKNOWN` and closes writer admission. Already-published reads and receipt queries continue.
+
+A success receipt ends with a 16-digit hexadecimal content digest: FNV-1a 64-bit over the transaction's ordered mutations — the operation count, then per operation a kind byte (delete 0, put 1), the key length and bytes, and for puts the value length and bytes. An empty value and a delete hash differently, and operation order is significant. The digest covers content only; the ticket, tier and commit coordinates travel as separate receipt fields. It depends solely on the mutations, so a store reopened from a full copy reports the identical digest for the same transaction. Receipts and trace rows captured from older versions end after the watermark and carry no digest; they still reconcile by coordinates, and the audit marks each such confirmation as content-unverified.
 
 The two listeners have independent session limits. `SUBMIT` uses the data listener. Mutating controls use the control listener. The APIs accept multiple complete request lines in one TCP session. Each response is completed before the next request in that same connection is handled.
 

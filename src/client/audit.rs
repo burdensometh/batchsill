@@ -22,6 +22,7 @@ pub(super) struct AuditConfig {
 struct Evidence {
     coordinate: Coordinate,
     original_tier: Option<Tier>,
+    digest: Option<u64>,
     source: Option<Origin>,
     count: usize,
 }
@@ -132,6 +133,15 @@ impl Observations {
                 }
                 previous.original_tier = Some(tier);
             }
+            if let Some(digest) = evidence.digest {
+                if previous.digest.is_some_and(|old| old != digest) {
+                    return Err(at(
+                        &origin,
+                        format_args!("content digest disagrees for {ticket}"),
+                    ));
+                }
+                previous.digest = Some(digest);
+            }
             previous.count += 1;
         } else {
             if self.tickets.len() == MAX_ENTRIES {
@@ -162,11 +172,19 @@ fn parse(raw: &str) -> Result<Option<(Ticket, Evidence)>, String> {
         return Ok(None);
     }
     let row: Vec<_> = raw.split('\t').collect();
-    let (ticket, original_tier, seq, group, water) = match row.as_slice() {
-        ["COMMITTED" | "REPLAY", ticket, tier, seq, group, water] => {
-            (*ticket, Some(tier.parse::<Tier>()?), *seq, *group, *water)
+    let (ticket, original_tier, seq, group, water, digest) = match row.as_slice() {
+        ["COMMITTED" | "REPLAY", ticket, tier, seq, group, water, rest @ ..] => {
+            let digest = digest_field(rest)?;
+            (
+                *ticket,
+                Some(tier.parse::<Tier>()?),
+                *seq,
+                *group,
+                *water,
+                digest,
+            )
         }
-        ["RESULT", worker, step, ticket, tier, sent, elapsed, seq, group, water, replay, verified] =>
+        ["RESULT", worker, step, ticket, tier, sent, elapsed, seq, group, water, replay, verified, rest @ ..] =>
         {
             decimal::<u32>(worker, "worker")?;
             decimal::<u32>(step, "step")?;
@@ -175,7 +193,8 @@ fn parse(raw: &str) -> Result<Option<(Ticket, Evidence)>, String> {
             flag(verified)?;
             let tier = tier.parse::<Tier>()?;
             let original = (!flag(replay)?).then_some(tier);
-            (*ticket, original, *seq, *group, *water)
+            let digest = digest_field(rest)?;
+            (*ticket, original, *seq, *group, *water, digest)
         }
         _ => return Err("receipt row has the wrong number of fields".into()),
     };
@@ -195,10 +214,22 @@ fn parse(raw: &str) -> Result<Option<(Ticket, Evidence)>, String> {
         Evidence {
             coordinate,
             original_tier,
+            digest,
             source: None,
             count: 1,
         },
     )))
+}
+
+/// Receipts written by older versions end after the watermark field and carry
+/// no content evidence; a dash marks a trace row whose server omitted the
+/// digest. Both reconcile by coordinates only.
+fn digest_field(rest: &[&str]) -> Result<Option<u64>, String> {
+    match rest {
+        [] | ["-"] => Ok(None),
+        [raw] => crate::model::parse_content_digest(raw).map(Some),
+        _ => Err("receipt row has the wrong number of fields".into()),
+    }
 }
 
 fn flag(value: &str) -> Result<bool, String> {
@@ -256,6 +287,7 @@ struct Audit<'a, W> {
 struct Totals {
     groups: u64,
     confirmed: u64,
+    unverified: u64,
     unobserved: u64,
     invalid: u64,
     ignored: u64,
@@ -268,6 +300,7 @@ impl<W: Write> Audit<'_, W> {
             self.counters.groups += 1;
         }
         let previous_confirmed = self.counters.confirmed;
+        let previous_unverified = self.counters.unverified;
         let previous_unknown = self.counters.unobserved;
         let previous_invalid = self.counters.invalid;
         for entry in group.entries() {
@@ -276,13 +309,14 @@ impl<W: Write> Audit<'_, W> {
         if self.config.details && group.number() >= self.config.from_group {
             writeln!(
                 self.out,
-                "GROUP_AUDIT\t{}\t{}\t{}\tconfirmed={}\tunobserved={}\tinvalid={}",
+                "GROUP_AUDIT\t{}\t{}\t{}\tconfirmed={}\tunobserved={}\tinvalid={}\tunverified={}",
                 group.number(),
                 location.start,
                 location.end,
                 self.counters.confirmed - previous_confirmed,
                 self.counters.unobserved - previous_unknown,
                 self.counters.invalid - previous_invalid,
+                self.counters.unverified - previous_unverified,
             )?;
         }
         Ok(())
@@ -318,17 +352,27 @@ impl<W: Write> Audit<'_, W> {
             return Ok(());
         };
         self.counters.duplicate_rows += observed.count.saturating_sub(1) as u64;
-        let actual = Coordinate::from(&Receipt::for_entry(group, entry));
-        if actual == observed.coordinate
+        let receipt = Receipt::for_entry(group, entry);
+        let actual = Coordinate::from(&receipt);
+        let coordinates_match = actual == observed.coordinate
             && observed
                 .original_tier
-                .is_none_or(|tier| tier == entry.proposal.tier())
-        {
+                .is_none_or(|tier| tier == entry.proposal.tier());
+        let content_match = observed
+            .digest
+            .is_none_or(|digest| digest == receipt.digest);
+        if coordinates_match && content_match {
             self.counters.confirmed += 1;
+            self.counters.unverified += u64::from(observed.digest.is_none());
             if self.config.details {
+                let content = if observed.digest.is_some() {
+                    "verified"
+                } else {
+                    "unverified"
+                };
                 writeln!(
                     self.out,
-                    "MATCH\t{ticket}\t{}\t{}\t{}\t{}",
+                    "MATCH\t{ticket}\t{}\t{}\t{}\t{}\tcontent={content}",
                     group.number(),
                     actual.sequence,
                     group.watermark(),
@@ -337,9 +381,12 @@ impl<W: Write> Audit<'_, W> {
             }
         } else {
             self.counters.invalid += 1;
+            let observed_digest = observed
+                .digest
+                .map_or_else(|| "-".to_string(), |digest| format!("{digest:016x}"));
             writeln!(
                 self.out,
-                "DIFFERENT\t{ticket}\tjournal={}@{}:{}:{}\tobserved={}@{}:{}",
+                "DIFFERENT\t{ticket}\tjournal={}@{}:{}:{}\tobserved={}@{}:{}\tjournal_digest={:016x}\tobserved_digest={observed_digest}",
                 actual.sequence,
                 actual.group,
                 actual.watermark,
@@ -347,6 +394,7 @@ impl<W: Write> Audit<'_, W> {
                 observed.coordinate.sequence,
                 observed.coordinate.group,
                 observed.coordinate.watermark,
+                receipt.digest,
             )?;
             self.wrong.push((ticket.clone(), location, observed));
         }
@@ -389,10 +437,11 @@ impl<W: Write> Audit<'_, W> {
         }
         writeln!(
             out,
-            "AUDIT\tgroups={}\tconfirmed={}\tunobserved={}\tinvalid={}\tmissing={}\tduplicates={}\tignored={}\tunrelated_rows={}\twatermark={}\ttail={}\ttail_bytes={}",
+            "AUDIT\tgroups={}\tconfirmed={}\tunobserved={}\tinvalid={}\tmissing={}\tduplicates={}\tignored={}\tunrelated_rows={}\twatermark={}\ttail={}\ttail_bytes={}\tunverified={}",
             counters.groups, counters.confirmed, counters.unobserved, counters.invalid, missing.len(),
             counters.duplicate_rows, counters.ignored, evidence.foreign_rows,
             recovery.watermark, recovery.tail.name(), recovery.tail.discarded_bytes(),
+            counters.unverified,
         ).map_err(io_problem)?;
         out.flush().map_err(io_problem)?;
         if !missing.is_empty() || counters.invalid != 0 {

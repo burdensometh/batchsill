@@ -176,6 +176,46 @@ impl Proposal {
     pub fn same_mutations(&self, other: &Self) -> bool {
         self.operations == other.operations
     }
+
+    /// Content digest over the ordered mutation list.
+    ///
+    /// FNV-1a 64-bit over a canonical framing: the u16 operation count, then
+    /// per operation a kind byte (delete 0, put 1), the u16 key length and key
+    /// bytes, and for puts the u32 value length and value bytes. An empty put
+    /// and a delete hash differently, and operation order is significant. The
+    /// ticket and tier are excluded; receipts carry them as separate fields.
+    /// The digest depends only on the mutations, so a store reopened from a
+    /// full copy recomputes the identical value.
+    pub fn content_digest(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET;
+        let mut feed = |bytes: &[u8]| {
+            for &byte in bytes {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+            }
+        };
+        feed(&(self.operations.len() as u16).to_le_bytes());
+        for operation in &self.operations {
+            let key = operation.key();
+            feed(&[u8::from(operation.value().is_some())]);
+            feed(&(key.len() as u16).to_le_bytes());
+            feed(key);
+            if let Some(value) = operation.value() {
+                feed(&(value.len() as u32).to_le_bytes());
+                feed(value);
+            }
+        }
+        hash
+    }
+}
+
+/// Parses the 16-digit hexadecimal content digest carried by a receipt row.
+pub fn parse_content_digest(raw: &str) -> Result<u64, String> {
+    if raw.len() != 16 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid content digest in receipt".into());
+    }
+    u64::from_str_radix(raw, 16).map_err(|_| "invalid content digest in receipt".into())
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +287,7 @@ pub struct Receipt {
     pub sequence: u64,
     pub group: u64,
     pub watermark: u64,
+    pub digest: u64,
 }
 
 impl Receipt {
@@ -257,6 +298,7 @@ impl Receipt {
             sequence: entry.sequence,
             group: group.number(),
             watermark: group.watermark(),
+            digest: entry.proposal.content_digest(),
         }
     }
 }

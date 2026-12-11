@@ -26,12 +26,13 @@ pub(super) fn lookup(writer: &mut impl Write, lookup: Lookup) -> io::Result<()> 
 fn receipt_row(writer: &mut impl Write, tag: &str, receipt: &Receipt) -> io::Result<()> {
     writeln!(
         writer,
-        "{tag}\t{}\t{}\t{}\t{}\t{}",
+        "{tag}\t{}\t{}\t{}\t{}\t{}\t{:016x}",
         receipt.ticket,
         receipt.tier.name(),
         receipt.sequence,
         receipt.group,
         receipt.watermark,
+        receipt.digest,
     )
 }
 

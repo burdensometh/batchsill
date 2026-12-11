@@ -243,9 +243,13 @@ struct Sample {
 
 impl Sample {
     fn print(&self, writer: &mut impl Write) -> std::io::Result<()> {
+        let digest = self
+            .commit
+            .digest
+            .map_or_else(|| "-".to_string(), |digest| format!("{digest:016x}"));
         writeln!(
             writer,
-            "RESULT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "RESULT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{digest}",
             self.worker,
             self.step,
             self.ticket,

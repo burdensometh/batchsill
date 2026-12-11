@@ -52,11 +52,11 @@ $BIN inspect ./var/example --from 1 --through 3 --values
 $BIN audit ./var/example --receipts client-a.tsv --receipts client-b.tsv --details
 ```
 
-Use `--strict` on the audit when the input trace covers all successful submissions in the audited range. A WAL ticket without a corresponding observed receipt is counted as unobserved. A recorded success absent from the WAL or tied to different coordinates is an error in either mode.
+Use `--strict` on the audit when the input trace covers all successful submissions in the audited range. A WAL ticket without a corresponding observed receipt is counted as unobserved. A recorded success absent from the WAL or tied to different coordinates is an error in either mode. Receipts written by this version end with a digest of the committed mutations, so the audit also verifies what each transaction wrote and deleted — an empty value is distinguished from a delete — not only where it committed. Older traces without digests still reconcile by coordinates; each such confirmation is counted as `unverified` in the summary and marked `content=unverified` in `--details` output.
 
 ## Commit and recovery contract
 
-- `QUEUED` means the service reserved a request seat. Only an eventual `COMMITTED` or `REPLAY` row confirms a transaction. Each row includes the ticket, original tier, transaction sequence, group number and group watermark.
+- `QUEUED` means the service reserved a request seat. Only an eventual `COMMITTED` or `REPLAY` row confirms a transaction. Each row includes the ticket, original tier, transaction sequence, group number, group watermark and a digest of the committed mutations.
 - Admission orders distinct transactions FIFO. The group chooses a prefix subject to the item and encoded-byte caps. A rush request inside that prefix can shorten the wait to seal the group. Windows bound coalescing while the writer is free. An already active group and surrounding storage latency may delay later groups. A duplicate in flight follows its original transaction and shares the original tier and result. Same-ticket retries must submit the original ordered mutation list.
 - A full group publishes atomically after file synchronization. A current read returns its own view watermark, and a pinned view remains fixed for the lifetime of the pin. Subsequent writes may become visible before a particular client receives its reply.
 - If a client loses the connection or receives `UNKNOWN`, it can query `TICKET` after the service has reopened. A filled frame that reached storage before acknowledgement may be recovered. If the same ticket is absent after a healthy reopen, retrying with the original mutations submits it anew. A missing receipt in a trace does not by itself determine persistence.
