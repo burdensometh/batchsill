@@ -84,7 +84,7 @@ impl Peer {
             });
         }
 
-        let multiline = matches!(tag, "PAGE" | "METRICS" | "GROUPS");
+        let multiline = matches!(tag, "PAGE" | "METRICS" | "GROUPS" | "CUTOFFS");
         let mut rows = vec![first];
         if multiline {
             loop {

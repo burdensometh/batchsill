@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::gateway::{read_line, serve, ServerConfig, MAX_REQUEST_BYTES};
 
 use super::audit::{self, AuditConfig};
+use super::cutoff::{self, CutoffConfig};
 use super::inspect::{self, Filter};
 use super::load::{self, LoadConfig};
 use super::observe::{self, WaitConfig, WatchConfig};
@@ -25,6 +26,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         "audit" => run_audit(args),
         "snapshot" => run_snapshot(args),
         "diff" => run_diff(args),
+        "cutoff" | "barrier" => run_cutoff(args),
+        "cutoffs" | "barriers" => run_cutoffs(args),
         "help" | "--help" | "-h" => {
             args.end()?;
             println!("{USAGE}");
@@ -50,6 +53,8 @@ batchsill watch ADDRESS [--samples N] [--interval-ms N] [--after GROUP]
 batchsill audit DIRECTORY --receipts FILE [--receipts FILE ...] [--from GROUP] [--strict] [--details]
 batchsill snapshot ADDRESS FILE [--lower HEX] [--upper HEX] [--page-size N]
 batchsill diff LEFT RIGHT [--limit N]
+batchsill cutoff ADDRESS [--timeout-ms N] [--poll-ms N]
+batchsill cutoffs ADDRESS [--limit N]
 batchsill reconcile ADDRESS TICKET [--timeout-ms N] [--poll-ms N] [--key HEX]
 ";
 
@@ -269,4 +274,30 @@ fn run_reconcile<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(
         }
     }
     observe::reconcile(&config, &mut io::stdout().lock())
+}
+
+fn run_cutoff<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(), String> {
+    let address = args.parsed("service address")?;
+    let mut config = CutoffConfig::new(address);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--timeout-ms" => config.timeout_ms = args.flag_arg(&option)?,
+            "--poll-ms" => config.poll_ms = args.flag_arg(&option)?,
+            _ => return Err(format!("unknown cutoff option {option}")),
+        }
+    }
+    cutoff::run(&config, &mut io::stdout().lock())
+}
+
+fn run_cutoffs<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(), String> {
+    let address = args.parsed("service address")?;
+    let mut limit = 32usize;
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--limit" => limit = args.flag_arg(&option)?,
+            _ => return Err(format!("unknown cutoffs option {option}")),
+        }
+    }
+    args.end()?;
+    cutoff::list(address, limit, &mut io::stdout().lock())
 }

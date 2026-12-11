@@ -20,9 +20,12 @@ pub(super) fn status(writer: &mut impl Write, engine: &Engine) -> io::Result<()>
     } else {
         "open"
     };
+    let cutoff_last = queue
+        .cutoff_last
+        .map_or_else(|| "-".to_owned(), |(id, state)| format!("{id}:{}", state.name()));
     writeln!(
         writer,
-        "STATUS\tpid={}\tuptime_ms={}\tmode={mode}\tgroup={}\twatermark={}\tdurable={}\tstage={stage}\tactive_group={group}\toffset={offset}\tqueued={}\tq_ordinary={}\tq_rush={}\toldest_ordinary_us={}\toldest_rush_us={}\twaiters={}\tinflight={}\tqueued_bytes={}\tresident_bytes={}\tpins={}\tkeys={}\ttickets={}\tsyncs={}\tpolicy={}",
+        "STATUS\tpid={}\tuptime_ms={}\tmode={mode}\tgroup={}\twatermark={}\tdurable={}\tstage={stage}\tactive_group={group}\toffset={offset}\tqueued={}\tq_ordinary={}\tq_rush={}\toldest_ordinary_us={}\toldest_rush_us={}\twaiters={}\tinflight={}\tqueued_bytes={}\tresident_bytes={}\tpins={}\tkeys={}\ttickets={}\tsyncs={}\tpolicy={}\tcutoff_waiting={}\tcutoff_completed={}\tcutoff_failed={}\tcutoff_last={cutoff_last}",
         std::process::id(),
         monitor.uptime.as_millis(),
         size.group,
@@ -42,6 +45,9 @@ pub(super) fn status(writer: &mut impl Write, engine: &Engine) -> io::Result<()>
         size.tickets,
         monitor.sync_calls,
         queue.revision.generation,
+        queue.cutoff_waiting,
+        queue.cutoff_completed,
+        queue.cutoff_failed,
     )
 }
 
@@ -125,6 +131,19 @@ pub(super) fn groups(
             group.location.start, group.location.end, group.bytes, group.sync_time.as_micros(),
             group.publication_time.as_micros(),
         )?;
+    }
+    writeln!(writer, "END")
+}
+
+pub(super) fn cutoffs(
+    writer: &mut impl Write,
+    engine: &Engine,
+    limit: usize,
+) -> io::Result<()> {
+    let records = engine.cutoff_records(limit);
+    writeln!(writer, "CUTOFFS\tcount={}", records.len())?;
+    for record in &records {
+        super::reply::cutoff(writer, record)?;
     }
     writeln!(writer, "END")
 }

@@ -55,6 +55,8 @@ def main():
             data, control, pid = row[1:]
             assert call(data, "PING") == "PONG\t1"
             assert f"pid={pid}" in call(control, "STATUS")
+            empty_cut = call(control, "CUTOFF")
+            assert empty_cut == "CUTOFF\t1\tcompleted\t0\t0\t0\t-", empty_cut
             first = call(data, "SUBMIT", "smoke-one", "ordinary", "P:41:7171", "P:80:")
             assert first.endswith("COMMITTED\tsmoke-one\tordinary\t1\t1\t1"), first
             left = root / "before.snapshot"
@@ -63,6 +65,18 @@ def main():
             log = concurrent_load(data)
             assert "COMMITTED\tsmoke-one\tordinary\t1\t1\t1" == call(data, "TICKET", "smoke-one")
             assert call(data, "GET", "current", "41").endswith("\t1\t7171")
+            full_cut = call(control, "CUTOFF")
+            cut_fields = full_cut.split("\t")
+            assert cut_fields[:4] == ["CUTOFF", "2", "completed", "97"], full_cut
+            assert cut_fields[5] == "0", full_cut
+            history = call(control, "CUTOFFS", "10")
+            assert history.startswith("CUTOFFS\tcount=2\n") and history.endswith("END"), history
+            assert "CUTOFF\t1\tcompleted\t0\t0\t0\t-" in history
+            status = call(control, "STATUS")
+            assert "cutoff_waiting=0" in status and "cutoff_completed=2" in status and "cutoff_last=2:completed" in status
+            cli_cut = run("cutoff", control, "--timeout-ms", "5000")
+            assert "CUTOFF\t3\tcompleted\t97\t" in cli_cut, cli_cut
+            assert "CUTOFFS\tcount=3" in run("cutoffs", control, "--limit", "10")
             assert run("snapshot", data, right, "--page-size", 2).startswith("EXPORTED\t98\t")
             assert "changes=96" in run("diff", left, right, "--limit", 3)
             receipts = root / "receipts.tsv"

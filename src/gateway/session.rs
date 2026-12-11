@@ -113,6 +113,24 @@ fn dispatch(
         Request::Metrics => control::metrics(writer, engine)?,
         Request::Groups { after, limit } => control::groups(writer, engine, after, limit)?,
         Request::Fault => control::fault(writer, engine)?,
+        Request::Cutoff => {
+            // Take the boundary and block this session until every covered
+            // transaction is durable and published, or the writer fails.
+            let outcome = match engine.cutoff() {
+                crate::batching::CutoffSubmission::Known(outcome) => outcome,
+                crate::batching::CutoffSubmission::Pending(pending) => pending.wait(),
+            };
+            reply::cutoff(writer, outcome.receipt())?;
+        }
+        Request::CutoffBegin => {
+            let receipt = engine.cutoff_begin();
+            reply::cutoff(writer, &receipt)?;
+        }
+        Request::CutoffQuery { id } => match engine.cutoff_record(id) {
+            Some(receipt) => reply::cutoff(writer, &receipt)?,
+            None => reply::error(writer, "CUTOFF", &format!("unknown cutoff {id}"))?,
+        },
+        Request::Cutoffs { limit } => control::cutoffs(writer, engine, limit)?,
         Request::SetPolicy { .. } | Request::Arm { .. } | Request::Release { .. }
             if matches!(port, Port::Data) =>
         {

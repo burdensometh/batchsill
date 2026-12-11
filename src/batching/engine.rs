@@ -9,6 +9,9 @@ use crate::journal;
 use crate::model::{Policy, Proposal, Receipt, Revision, Ticket, MAX_TRANSACTION_BYTES};
 use crate::ops::{Faults, Monitor};
 
+use super::cutoff::{
+    CutoffOutcome, CutoffReceipt, CutoffState, CutoffSubmission, CutoffWait,
+};
 use super::queue::{Queue, QueueSnapshot, Waiter};
 use super::worker;
 
@@ -142,6 +145,83 @@ impl Engine {
         Ok(revision)
     }
 
+    /// Take a write cutoff point and wait until every transaction accepted at
+    /// the boundary is synchronized and published.
+    ///
+    /// Returns [`CutoffSubmission::Known`] immediately when the point is
+    /// already terminal (an empty store or a writer that has already failed);
+    /// otherwise the returned [`CutoffWait`] resolves when the commit worker
+    /// drains the boundary. Later submissions keep being admitted and sit behind
+    /// the cutoff barrier, so they neither belong to this wait nor delay it.
+    pub fn cutoff(&self) -> CutoffSubmission {
+        let (reply, receiver) = mpsc::channel::<CutoffOutcome>();
+        let mut queue = self.queue.lock().expect("queue lock");
+        // Read catalog coordinates while holding the queue lock so a cutoff
+        // born completed reports the exact published point even if a group
+        // publishes concurrently with creation.
+        let size = self.catalog.size();
+        let receipt = queue.register_cutoff(Some(reply), size.watermark, size.group);
+        if receipt.state == CutoffState::Waiting {
+            self.changed.notify_one();
+            CutoffSubmission::Pending(CutoffWait(receiver))
+        } else {
+            let outcome = match receipt.state {
+                CutoffState::Completed => CutoffOutcome::Completed(receipt),
+                CutoffState::Failed => CutoffOutcome::Failed(receipt),
+                CutoffState::Waiting => unreachable!("register_cutoff returned waiting"),
+            };
+            CutoffSubmission::Known(outcome)
+        }
+    }
+
+    /// Create a cutoff without a blocking waiter. The record starts as
+    /// `waiting` (or is already terminal) and is observed through
+    /// [`Engine::cutoff_record`], [`Engine::cutoff_records`] or STATUS.
+    pub fn cutoff_begin(&self) -> CutoffReceipt {
+        let mut queue = self.queue.lock().expect("queue lock");
+        let size = self.catalog.size();
+        let receipt = queue.register_cutoff(None, size.watermark, size.group);
+        if receipt.state == CutoffState::Waiting {
+            self.changed.notify_one();
+        }
+        receipt
+    }
+
+    /// Query one cutoff by id. Waiting rows report the live published
+    /// watermark/group; terminal rows report the point's final coordinates.
+    pub fn cutoff_record(&self, id: u64) -> Option<CutoffReceipt> {
+        let size = self.catalog.size();
+        let queue = self.queue.lock().expect("queue lock");
+        queue.cutoff_receipt(id, size.watermark, size.group)
+    }
+
+    /// Return up to `limit` recent cutoff records in creation order.
+    pub fn cutoff_records(&self, limit: usize) -> Vec<CutoffReceipt> {
+        let size = self.catalog.size();
+        let queue = self.queue.lock().expect("queue lock");
+        queue.cutoff_receipts(limit, size.watermark, size.group)
+    }
+
+    /// Worker hook: a batch with the given highest accept sequence has been
+    /// synced and published. Resolve due cutoffs and wake the selector.
+    pub(super) fn advance_cutoffs(&self, last_accept: u64, watermark: u64, group: u64) {
+        let changed = {
+            let mut queue = self.queue.lock().expect("queue lock");
+            queue.note_published(last_accept, watermark, group)
+        };
+        if changed {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Blocking convenience used by callers that only need the final result.
+    pub fn cutoff_wait(&self) -> CutoffOutcome {
+        match self.cutoff() {
+            CutoffSubmission::Known(outcome) => outcome,
+            CutoffSubmission::Pending(wait) => wait.wait(),
+        }
+    }
+
     pub fn record(&self, ticket: &Ticket) -> Lookup {
         let queue = self.queue.lock().expect("queue lock");
         if let Some(record) = self.catalog.record(ticket) {
@@ -273,5 +353,61 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.engine.close();
+    }
+}
+
+#[cfg(test)]
+mod cutoff_failure_surface {
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::journal::{Recovery, Tail};
+    use crate::ops::{Faults, Monitor};
+
+    fn failed_engine() -> Arc<Engine> {
+        let config = Config::default();
+        let catalog = Catalog::new(config.pin_limit);
+        let recovery = Recovery {
+            groups: 0,
+            watermark: 0,
+            end: 16,
+            scanned_len: 16,
+            tail: Tail::Clean,
+        };
+        Arc::new(Engine {
+            queue: Mutex::new(Queue::new(config.policy)),
+            changed: Condvar::new(),
+            catalog,
+            monitor: Monitor::new(recovery),
+            faults: Faults::new(false),
+            config,
+        })
+    }
+
+    #[test]
+    fn cutoff_after_writer_fatal_is_observed_failed_everywhere() {
+        let engine = failed_engine();
+        engine.queue.lock().expect("queue").fatal = Some("sync WAL at byte 104: EIO".into());
+
+        let begun = engine.cutoff_begin();
+        assert_eq!(begun.state, CutoffState::Failed);
+        assert!(begun.error.as_deref().unwrap().contains("EIO"));
+
+        match engine.cutoff() {
+            CutoffSubmission::Known(CutoffOutcome::Failed(receipt)) => {
+                assert_eq!(receipt.id, 2);
+                assert_eq!(receipt.state, CutoffState::Failed);
+            }
+            _ => panic!("expected a known failed cutoff"),
+        }
+
+        let queried = engine.cutoff_record(1).expect("record exists");
+        assert_eq!(queried.state, CutoffState::Failed);
+        assert_eq!(engine.cutoff_records(128).len(), 2);
+
+        let snapshot = engine.queue_snapshot();
+        assert_eq!(snapshot.cutoff_failed, 2);
+        assert_eq!(snapshot.cutoff_waiting, 0);
+        assert_eq!(snapshot.cutoff_last, Some((2, CutoffState::Failed)));
+        assert!(snapshot.fatal.is_some());
     }
 }

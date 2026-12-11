@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use crate::batching::{Lookup, Outcome};
+use crate::batching::{CutoffReceipt, Lookup, Outcome};
 use crate::catalog::{Page, View};
 use crate::model::{hex, Receipt};
 
@@ -12,6 +12,22 @@ pub(super) fn outcome(writer: &mut impl Write, outcome: Outcome) -> io::Result<(
         }
         Outcome::Failed { reason, detail } => error(writer, reason.name(), &detail),
     }
+}
+
+/// Render one cutoff state row:
+/// `CUTOFF id state watermark group covered detail`.
+pub(super) fn cutoff(writer: &mut impl Write, receipt: &CutoffReceipt) -> io::Result<()> {
+    let detail = receipt.error.as_deref().map_or_else(|| "-".to_owned(), literal);
+    writeln!(
+        writer,
+        "CUTOFF\t{}\t{}\t{}\t{}\t{}\t{}",
+        receipt.id,
+        receipt.state.name(),
+        receipt.watermark,
+        receipt.group,
+        receipt.covered,
+        detail
+    )
 }
 
 pub(super) fn lookup(writer: &mut impl Write, lookup: Lookup) -> io::Result<()> {

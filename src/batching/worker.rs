@@ -12,6 +12,8 @@ struct Batch {
     revision: u64,
     selected: Vec<Queued>,
     dispatched: Instant,
+    /// Accept sequence of the last (highest-order) selected transaction.
+    last_accept: u64,
 }
 
 pub(super) fn run(engine: &Engine, mut journal: Journal) {
@@ -41,10 +43,13 @@ fn select(engine: &Engine) -> Option<Batch> {
             }
             Selection::Ready(count) => {
                 debug_assert!(count > 0, "policy always fits one legal transaction");
+                let selected = queue.drain_entries(count);
+                let last_accept = selected.last().map_or(0, |entry| entry.accept_seq);
                 return Some(Batch {
                     revision: queue.revision.generation,
-                    selected: queue.queue.drain(..count).collect(),
+                    selected,
                     dispatched: now,
+                    last_accept,
                 });
             }
         }
@@ -137,6 +142,9 @@ fn commit(engine: &Engine, journal: &mut Journal, batch: &Batch) -> Result<(), S
         batch.dispatched.elapsed(),
     );
     complete(engine, &group);
+    // The frame is synced and the catalog is published, so every cutoff whose
+    // boundary lies in this prefix is now durable and visible to readers.
+    engine.advance_cutoffs(batch.last_accept, group.watermark(), group.number());
     Ok(())
 }
 
@@ -176,6 +184,9 @@ fn reject_remaining(engine: &Engine, batch: &Batch, problem: String) {
     let mut queue = engine.queue.lock().expect("queue lock");
     queue.closed = true;
     queue.fatal = Some(problem.clone());
+    // Every cutoff still waiting can never reach its durable point: propagate
+    // the storage failure so the duty endpoint reports `failed`.
+    queue.fail_waiting_cutoffs(&problem);
     let selected: HashSet<&Ticket> = batch
         .selected
         .iter()

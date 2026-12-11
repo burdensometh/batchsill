@@ -45,6 +45,21 @@ $BIN snapshot 127.0.0.1:7410 after.tsv --page-size 10
 $BIN diff before.tsv after.tsv
 ```
 
+Before a file-level backup, take a write cutoff on the control listener and wait for the transactions accepted at that point to be synced and visible. The cutoff forces its ordinary tickets to flush immediately instead of waiting for the coalescing window; requests arriving afterwards keep being accepted and stay outside the wait. An empty store produces a completed cutoff with no extra WAL write.
+
+```sh
+$BIN cutoff 127.0.0.1:7411 --timeout-ms 30000
+# CUTOFF  1  completed  <watermark>  <group>  <covered>  -
+# Only after this command exits successfully may the store directory be copied.
+$BIN call 127.0.0.1:7411 CUTOFF_BEGIN          # create without blocking
+$BIN call 127.0.0.1:7411 CUTOFF 1              # waiting | completed | failed
+$BIN call 127.0.0.1:7411 CUTOFFS 32
+$BIN cutoffs 127.0.0.1:7411 --limit 32
+$BIN call 127.0.0.1:7411 STATUS | tr '\t' '\n' | grep cutoff
+```
+
+A `failed` cutoff row carries the storage diagnostic; the writer then closes admission and `STATUS` reports `mode=failed`. See [Protocol](docs/protocol.md#write-cutoffs-for-backup) for the full contract.
+
 After stopping the service, inspect the actual WAL or compare its committed tickets to recorded client traces. Offline tools take a shared directory lock and refuse an active writer.
 
 ```sh

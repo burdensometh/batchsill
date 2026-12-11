@@ -23,6 +23,10 @@ pub(super) enum Request {
     Fault,
     Arm { fault: Fault, hold: Duration },
     Release { generation: u64 },
+    Cutoff,
+    CutoffBegin,
+    CutoffQuery { id: u64 },
+    Cutoffs { limit: usize },
     Quit,
 }
 
@@ -115,12 +119,43 @@ impl Request {
             "RELEASE" => Self::Release {
                 generation: fields.number("fault generation")?,
             },
+            "CUTOFF" | "BARRIER" | "CHECKPOINT" | "DRAIN" => parse_cutoff(&mut fields)?,
+            "CUTOFF_BEGIN" | "BARRIER_BEGIN" | "CHECKPOINT_BEGIN" => Self::CutoffBegin,
+            "CUTOFFS" | "BARRIERS" | "CHECKPOINTS" => {
+                let limit = match fields.0.next() {
+                    None => 32,
+                    Some(raw) => decimal_field(raw, "cutoff history limit")?,
+                };
+                if !(1..=128).contains(&limit) {
+                    return Err("cutoff history limit must be 1–128".into());
+                }
+                Self::Cutoffs { limit }
+            }
             "QUIT" => Self::Quit,
             _ => return Err(format!("unknown command {command}")),
         };
         fields.end()?;
         Ok(result)
     }
+}
+
+fn parse_cutoff(fields: &mut Columns<'_>) -> Result<Request, String> {
+    match fields.0.next() {
+        None => Ok(Request::Cutoff),
+        Some(raw) if raw.eq_ignore_ascii_case("begin") || raw == "now" => {
+            Ok(Request::CutoffBegin)
+        }
+        Some(raw) => Ok(Request::CutoffQuery {
+            id: decimal_field(raw, "cutoff id")?,
+        }),
+    }
+}
+
+fn decimal_field<T: std::str::FromStr>(raw: &str, label: &str) -> Result<T, String> {
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{label} must be decimal"));
+    }
+    raw.parse().map_err(|_| format!("invalid {label}"))
 }
 
 fn parse_proposal(mut fields: Columns<'_>) -> Result<Proposal, String> {
