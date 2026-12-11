@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::gateway::{read_line, MAX_REQUEST_BYTES, MAX_RESPONSE_LINE_BYTES};
 
-const MAX_REPLY_ROWS: usize = 144;
+const MAX_REPLY_ROWS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub(super) struct Reply {
@@ -77,25 +77,46 @@ impl Peer {
     pub fn request(&mut self, request: &str) -> Result<Reply, String> {
         self.send(request)?;
         let first = self.row()?;
-        let tag = first.split('\t').next().unwrap_or_default();
+        let tag = first.split('\t').next().unwrap_or_default().to_owned();
         if tag == "QUEUED" {
             return Ok(Reply {
                 rows: vec![first, self.row()?],
             });
         }
 
-        let multiline = matches!(tag, "PAGE" | "METRICS" | "GROUPS");
+        let multiline = matches!(tag.as_str(), "PAGE" | "METRICS" | "GROUPS" | "BATCH");
         let mut rows = vec![first];
         if multiline {
-            loop {
-                if rows.len() >= MAX_REPLY_ROWS {
-                    return Err("multiline reply exceeds its row limit".into());
+            if tag == "BATCH" {
+                // The header carries the exact number of STREAM ... END groups
+                // in this reply. A zero count means the reply is one line.
+                let expected = rows[0]
+                    .split('\t')
+                    .nth(1)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or("malformed BATCH header")?;
+                let mut seen = 0usize;
+                while seen < expected {
+                    if rows.len() >= MAX_REPLY_ROWS {
+                        return Err("multiline reply exceeds its row limit".into());
+                    }
+                    let row = self.row()?;
+                    if row.split('\t').next().unwrap_or_default() == "END" {
+                        seen += 1;
+                    }
+                    rows.push(row);
                 }
-                let row = self.row()?;
-                let done = row == "END";
-                rows.push(row);
-                if done {
-                    break;
+            } else {
+                loop {
+                    if rows.len() >= MAX_REPLY_ROWS {
+                        return Err("multiline reply exceeds its row limit".into());
+                    }
+                    let row = self.row()?;
+                    let done = row == "END";
+                    rows.push(row);
+                    if done {
+                        break;
+                    }
                 }
             }
         }

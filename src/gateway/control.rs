@@ -68,6 +68,15 @@ pub(super) fn metrics(writer: &mut impl Write, engine: &Engine) -> io::Result<()
         monitor.published,
     )?;
     distribution(writer, "disk", "fsync", monitor.sync_latency)?;
+    for subscription in engine.subscription_report() {
+        writeln!(
+            writer,
+            "SUBSCRIPTION\tname={}\tcursor={}\tlag={}",
+            subscription.name.as_str(),
+            subscription.cursor,
+            subscription.lag,
+        )?;
+    }
     if let Some(error) = engine.queue_snapshot().fatal {
         writeln!(writer, "FAILED\t{}", literal(&error))?;
     }

@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use crate::catalog::{Catalog, Record};
 use crate::journal;
 use crate::model::{Policy, Proposal, Receipt, Revision, Ticket, MAX_TRANSACTION_BYTES};
 use crate::ops::{Faults, Monitor};
+use crate::subscribe::{Pulled, Registry, SubscriptionInfo};
 
 use super::queue::{Queue, QueueSnapshot, Waiter};
 use super::worker;
@@ -101,12 +102,69 @@ pub struct Engine {
     pub(super) catalog: Catalog,
     pub(super) monitor: Monitor,
     pub(super) faults: Faults,
+    archive: RwLock<journal::GroupArchive>,
+    subscriptions: Registry,
     config: Config,
 }
 
 impl Engine {
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub fn subscriptions(&self) -> &Registry {
+        &self.subscriptions
+    }
+
+    pub fn subscribe(&self, name: &Ticket) -> Result<u64, String> {
+        self.subscriptions.subscribe(name)
+    }
+
+    pub fn pull_subscription(
+        &self,
+        name: &Ticket,
+        max_groups: usize,
+    ) -> Result<Vec<Pulled>, String> {
+        if max_groups == 0 {
+            return Err("a pull must request at least one group".into());
+        }
+        let cursor = self.subscriptions.cursor_of(name)?;
+        // Only a shared lock is needed: pulls never block the commit worker
+        // from indexing freshly published groups.
+        let archive = self.archive.read().expect("archive lock");
+        let published = archive.published();
+        let mut pulled = Vec::new();
+        let mut number = cursor;
+        while number < published && pulled.len() < max_groups {
+            number += 1;
+            let (group, location) = archive.read(number)?;
+            pulled.push(Pulled { group, location });
+        }
+        Ok(pulled)
+    }
+
+    pub fn acknowledge(&self, name: &Ticket, group: u64) -> Result<u64, String> {
+        let archive = self.archive.read().expect("archive lock");
+        self.subscriptions.ack(&archive, name, group)
+    }
+
+    pub fn subscription_report(&self) -> Vec<SubscriptionInfo> {
+        let published = self.archive.read().expect("archive lock").published();
+        self.subscriptions.snapshot(published)
+    }
+
+    /// Records a group in the read-only archive. The worker calls this only
+    /// after the group has been published, so frames still in flight can never
+    /// be pulled by a downstream.
+    pub(super) fn index_published(
+        &self,
+        group: u64,
+        location: journal::GroupLocation,
+    ) -> Result<(), String> {
+        self.archive
+            .write()
+            .expect("archive lock")
+            .note(group, location)
     }
 
     pub fn monitor(&self) -> &Monitor {
@@ -233,13 +291,16 @@ impl Runtime {
     pub fn open(root: &Path, config: Config) -> Result<Self, String> {
         let config = config.validate()?;
         let catalog = Catalog::new(config.pin_limit);
-        let (journal, recovery) = journal::open(root, |group, _| catalog.publish(group))?;
+        let (journal, archive, recovery) = journal::open(root, |group, _| catalog.publish(group))?;
+        let subscriptions = Registry::open(root)?;
         let engine = Arc::new(Engine {
             queue: Mutex::new(Queue::new(config.policy)),
             changed: Condvar::new(),
             catalog,
             monitor: Monitor::new(recovery),
             faults: Faults::new(config.enable_faults),
+            archive: RwLock::new(archive),
+            subscriptions,
             config,
         });
         let worker_engine = Arc::clone(&engine);

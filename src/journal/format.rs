@@ -15,7 +15,7 @@ pub const GROUP_TRAILER_BYTES: usize = 24;
 pub const GROUP_OVERHEAD: usize = GROUP_HEADER_BYTES + GROUP_TRAILER_BYTES;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Header {
+pub struct Header {
     pub number: u64,
     pub first: u64,
     pub count: usize,
@@ -26,6 +26,23 @@ impl Header {
     pub fn frame_len(self) -> usize {
         GROUP_OVERHEAD + self.payload_len
     }
+}
+
+/// Encodes a group into one complete journal frame.
+pub fn encode(group: &Group) -> Result<Vec<u8>, String> {
+    encode_frame(group)
+}
+
+/// Validates one complete frame (header, payload and trailer) and decodes the
+/// group it carries. Used both by the writer's own recovery and by downstream
+/// replica journals that persist the identical wire bytes.
+pub fn decode_frame(
+    raw_header: &[u8; GROUP_HEADER_BYTES],
+    payload: &[u8],
+    trailer: &[u8; GROUP_TRAILER_BYTES],
+) -> Result<Group, String> {
+    let header = check_group_header(raw_header)?;
+    decode(header, payload, trailer)
 }
 
 pub(super) fn file_header() -> [u8; FILE_HEADER_BYTES] {
@@ -75,7 +92,7 @@ pub(super) fn check_group_header(bytes: &[u8; GROUP_HEADER_BYTES]) -> Result<Hea
     Ok(header)
 }
 
-pub(super) fn encode(group: &Group) -> Result<Vec<u8>, String> {
+pub(super) fn encode_frame(group: &Group) -> Result<Vec<u8>, String> {
     let payload_len = group.payload_len();
     let frame_len = payload_len + GROUP_OVERHEAD;
     if frame_len > MAX_GROUP_BYTES {

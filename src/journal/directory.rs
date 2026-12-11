@@ -4,17 +4,18 @@ use std::path::Path;
 
 use crate::model::Group;
 
+use super::archive::GroupArchive;
 use super::format::file_header;
 use super::reader::{scan, GroupLocation, Recovery};
 use super::writer::Journal;
 
-const LOCK_FILE: &str = "writer.lock";
-const WAL_FILE: &str = "ledger.wal";
+pub(super) const LOCK_FILE: &str = "writer.lock";
+pub(super) const WAL_FILE: &str = "ledger.wal";
 
 pub fn open(
     root: &Path,
     replay: impl FnMut(&Group, GroupLocation) -> Result<(), String>,
-) -> Result<(Journal, Recovery), String> {
+) -> Result<(Journal, GroupArchive, Recovery), String> {
     ensure_directory(root).map_err(|error| format!("create store {}: {error}", root.display()))?;
     let directory = File::open(root).map_err(|error| format!("open store directory: {error}"))?;
     let lock = OpenOptions::new()
@@ -49,7 +50,12 @@ pub fn open(
         .sync_all()
         .map_err(|error| format!("sync store directory: {error}"))?;
 
-    let recovery = scan(&mut file, replay)?;
+    let mut locations = Vec::new();
+    let mut replay = replay;
+    let recovery = scan(&mut file, |group, location| {
+        locations.push(location);
+        replay(group, location)
+    })?;
     if recovery.tail.discarded_bytes() != 0 {
         file.set_len(recovery.end)
             .map_err(|error| format!("truncate incomplete group: {error}"))?;
@@ -58,7 +64,12 @@ pub fn open(
         .map_err(|error| format!("sync recovered WAL: {error}"))?;
     file.seek(SeekFrom::Start(recovery.end))
         .map_err(|error| format!("seek to append point: {error}"))?;
-    Ok((Journal::new(file, lock, recovery), recovery))
+    let reader = OpenOptions::new()
+        .read(true)
+        .open(root.join(WAL_FILE))
+        .map_err(|error| format!("open ledger archive handle: {error}"))?;
+    let archive = GroupArchive::new(reader, &locations);
+    Ok((Journal::new(file, lock, recovery), archive, recovery))
 }
 
 fn ensure_directory(path: &Path) -> std::io::Result<()> {

@@ -107,6 +107,21 @@ fn dispatch(
             *pin = None;
             writeln!(writer, "UNPINNED")?;
         }
+        Request::Subscribe(name) => match engine.subscribe(&name) {
+            Ok(cursor) => writeln!(writer, "SUBSCRIBED\t{name}\t{cursor}")?,
+            Err(message) => reply::error(writer, "SUBSCRIBE", &message)?,
+        },
+        Request::Pull { name, max_groups } => match engine.pull_subscription(&name, max_groups) {
+            Ok(pulled) => {
+                let groups = pulled.iter().map(|record| &record.group).collect::<Vec<_>>();
+                reply::stream(writer, &groups)?;
+            }
+            Err(message) => reply::error(writer, "PULL", &message)?,
+        },
+        Request::Ack { name, group } => match engine.acknowledge(&name, group) {
+            Ok(cursor) => writeln!(writer, "ACKED\t{name}\t{cursor}")?,
+            Err(message) => reply::error(writer, "ACK", &message)?,
+        },
         Request::Status => control::status(writer, engine)?,
         Request::Recovery => control::recovery(writer, engine)?,
         Request::Policy => control::policy(writer, engine.revision())?,

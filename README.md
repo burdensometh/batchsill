@@ -52,6 +52,18 @@ $BIN inspect ./var/example --from 1 --through 3 --values
 $BIN audit ./var/example --receipts client-a.tsv --receipts client-b.tsv --details
 ```
 
+## Downstream replicas
+
+A downstream process advances its own copy one group at a time. Each named subscription holds a durable cursor (the last fully processed group) in the store, so both the service and the downstream can reopen and continue. Groups are streamed only after publication; a frame written to disk but not yet visible to readers is never sent. Pulling never blocks the writer, so a stalled downstream merely accumulates lag and catches up from its recorded position once it resumes. The downstream writes every pulled group into its own checksummed replica journal and syncs it before acknowledging, which gives at-least-once delivery with no gaps.
+
+```sh
+$BIN replicate 127.0.0.1:7410 feeder-a ./var/replica-a --batch 16 --poll-ms 100
+$BIN call 127.0.0.1:7411 METRICS   # SUBSCRIPTION rows show each cursor and lag
+$BIN inspect ./var/replica-a/journal --values
+```
+
+The command exits after `--idle-polls` consecutive empty pulls; rerun it later and it resumes at the next group. On the wire the same primitives are `SUBSCRIBE name`, `PULL name limit` and `ACK name group`, documented in [Protocol](docs/protocol.md).
+
 Use `--strict` on the audit when the input trace covers all successful submissions in the audited range. A WAL ticket without a corresponding observed receipt is counted as unobserved. A recorded success absent from the WAL or tied to different coordinates is an error in either mode.
 
 ## Commit and recovery contract

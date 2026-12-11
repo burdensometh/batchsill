@@ -8,6 +8,32 @@ use super::format::{
     GROUP_TRAILER_BYTES,
 };
 
+/// Reads and validates one complete group frame starting at `start`.
+pub(super) fn read_frame_at(
+    file: &mut File,
+    start: u64,
+) -> Result<(Group, GroupLocation), String> {
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| format!("seek WAL at byte {start}: {error}"))?;
+    let mut raw_header = [0; GROUP_HEADER_BYTES];
+    read_at(file, &mut raw_header, start)?;
+    let header = check_group_header(&raw_header).map_err(|error| at(start, error))?;
+
+    let mut payload = vec![0; header.payload_len];
+    let payload_offset = start + GROUP_HEADER_BYTES as u64;
+    read_at(file, &mut payload, payload_offset)?;
+    let mut trailer = [0; GROUP_TRAILER_BYTES];
+    read_at(
+        file,
+        &mut trailer,
+        payload_offset + header.payload_len as u64,
+    )?;
+
+    let group = decode(header, &payload, &trailer).map_err(|error| at(start, error))?;
+    let end = start + header.frame_len() as u64;
+    Ok((group, GroupLocation { start, end }))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GroupLocation {
     pub start: u64,
@@ -103,19 +129,9 @@ pub(super) fn scan(
             break;
         }
 
-        let mut payload = vec![0; header.payload_len];
-        let payload_offset = start + GROUP_HEADER_BYTES as u64;
-        read_at(file, &mut payload, payload_offset)?;
-        let mut trailer = [0; GROUP_TRAILER_BYTES];
-        read_at(
-            file,
-            &mut trailer,
-            payload_offset + header.payload_len as u64,
-        )?;
-
-        let group = decode(header, &payload, &trailer).map_err(|error| at(start, error))?;
-        let end = start + expected;
-        visit(&group, GroupLocation { start, end }).map_err(|error| at(start, error))?;
+        let (group, location) = read_frame_at(file, start).map_err(|error| at(start, error))?;
+        let end = location.end;
+        visit(&group, location).map_err(|error| at(start, error))?;
         recovery.groups = group.number();
         recovery.watermark = group.watermark();
         recovery.end = end;

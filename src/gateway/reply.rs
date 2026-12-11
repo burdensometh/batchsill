@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::batching::{Lookup, Outcome};
 use crate::catalog::{Page, View};
-use crate::model::{hex, Receipt};
+use crate::model::{hex, Group, Receipt};
 
 pub(super) fn outcome(writer: &mut impl Write, outcome: Outcome) -> io::Result<()> {
     match outcome {
@@ -70,6 +70,47 @@ pub(super) fn page(writer: &mut impl Write, page: Page) -> io::Result<()> {
         )?;
     }
     writeln!(writer, "END")
+}
+
+/// Streams published groups as the original puts and deletes. The leading
+/// `BATCH` row tells the client exactly how many `STREAM ... END` groups follow,
+/// so a zero-count pull is a single line and no socket probing is needed to
+/// find the reply boundary.
+pub(super) fn stream(writer: &mut impl Write, groups: &[&Group]) -> io::Result<()> {
+    writeln!(writer, "BATCH\t{}", groups.len())?;
+    for group in groups {
+        writeln!(
+            writer,
+            "STREAM\t{}\t{}\t{}\t{}",
+            group.number(),
+            group.first(),
+            group.watermark(),
+            group.entries().len()
+        )?;
+        for entry in group.entries() {
+            let proposal = &entry.proposal;
+            writeln!(
+                writer,
+                "TXN\t{}\t{}\t{}\t{}",
+                proposal.ticket(),
+                proposal.tier().name(),
+                entry.sequence,
+                proposal.operations().len()
+            )?;
+            for operation in proposal.operations() {
+                match operation {
+                    crate::model::Operation::Put { key, value } => {
+                        writeln!(writer, "OP\tP\t{}\t{}", hex(key), hex(value))?;
+                    }
+                    crate::model::Operation::Delete { key } => {
+                        writeln!(writer, "OP\tD\t{}", hex(key))?;
+                    }
+                }
+            }
+        }
+        writeln!(writer, "END")?;
+    }
+    Ok(())
 }
 
 pub(super) fn error(writer: &mut impl Write, code: &str, message: &str) -> io::Result<()> {

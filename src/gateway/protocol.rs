@@ -14,6 +14,9 @@ pub(super) enum Request {
     Page { source: Source, range: Range },
     Pin,
     Unpin,
+    Subscribe(Ticket),
+    Pull { name: Ticket, max_groups: usize },
+    Ack { name: Ticket, group: u64 },
     Status,
     Metrics,
     Groups { after: u64, limit: usize },
@@ -72,6 +75,23 @@ impl Request {
             },
             "PIN" => Self::Pin,
             "UNPIN" => Self::Unpin,
+            "SUBSCRIBE" => Self::Subscribe(Ticket::new(fields.field("subscription name")?)?),
+            "PULL" => {
+                let name = Ticket::new(fields.field("subscription name")?)?;
+                let max_groups = fields.number("pull group limit")?;
+                if !(1..=128).contains(&max_groups) {
+                    return Err("pull group limit must be 1–128".into());
+                }
+                Self::Pull { name, max_groups }
+            }
+            "ACK" => {
+                let name = Ticket::new(fields.field("subscription name")?)?;
+                let group = fields.number("acknowledged group")?;
+                if group == 0 {
+                    return Err("acknowledged group must start at 1".into());
+                }
+                Self::Ack { name, group }
+            }
             "STATUS" => Self::Status,
             "METRICS" => Self::Metrics,
             "GROUPS" => {

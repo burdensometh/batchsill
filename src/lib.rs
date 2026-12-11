@@ -5,3 +5,4 @@ pub mod gateway;
 pub mod journal;
 pub mod model;
 pub mod ops;
+pub mod subscribe;

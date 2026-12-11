@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::Group;
 
-use super::format::encode;
+use super::format::encode_frame;
 use super::reader::{GroupLocation, Recovery};
 
 pub struct Journal {
@@ -62,7 +62,7 @@ impl Journal {
             return Err("append would introduce a gap in the journal".into());
         }
 
-        let frame = encode(group)?;
+        let frame = encode_frame(group)?;
         let end = self
             .end
             .checked_add(frame.len() as u64)

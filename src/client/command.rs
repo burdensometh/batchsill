@@ -8,6 +8,7 @@ use super::audit::{self, AuditConfig};
 use super::inspect::{self, Filter};
 use super::load::{self, LoadConfig};
 use super::observe::{self, WaitConfig, WatchConfig};
+use super::replicate::{self, ReplicateConfig};
 use super::snapshot::{self, Capture};
 use super::transport::Peer;
 
@@ -25,6 +26,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         "audit" => run_audit(args),
         "snapshot" => run_snapshot(args),
         "diff" => run_diff(args),
+        "replicate" => run_replicate(args),
         "help" | "--help" | "-h" => {
             args.end()?;
             println!("{USAGE}");
@@ -50,6 +52,7 @@ batchsill watch ADDRESS [--samples N] [--interval-ms N] [--after GROUP]
 batchsill audit DIRECTORY --receipts FILE [--receipts FILE ...] [--from GROUP] [--strict] [--details]
 batchsill snapshot ADDRESS FILE [--lower HEX] [--upper HEX] [--page-size N]
 batchsill diff LEFT RIGHT [--limit N]
+batchsill replicate ADDRESS NAME REPLICA_DIR [--batch N] [--poll-ms N] [--idle-polls N]
 batchsill reconcile ADDRESS TICKET [--timeout-ms N] [--poll-ms N] [--key HEX]
 ";
 
@@ -269,4 +272,20 @@ fn run_reconcile<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(
         }
     }
     observe::reconcile(&config, &mut io::stdout().lock())
+}
+
+fn run_replicate<I: Iterator<Item = String>>(mut args: Arguments<I>) -> Result<(), String> {
+    let address = args.parsed("service address")?;
+    let name = args.required("subscription name")?;
+    let replica_dir = PathBuf::from(args.required("replica directory")?);
+    let mut config = ReplicateConfig::new(address, name, replica_dir);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--batch" => config.batch = args.flag_arg(&option)?,
+            "--poll-ms" => config.poll_ms = args.flag_arg(&option)?,
+            "--idle-polls" => config.idle_polls = args.flag_arg(&option)?,
+            _ => return Err(format!("unknown replicate option {option}")),
+        }
+    }
+    replicate::run(&config, &mut io::stdout().lock())
 }

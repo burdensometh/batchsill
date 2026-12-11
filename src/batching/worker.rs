@@ -130,6 +130,7 @@ fn commit(engine: &Engine, journal: &mut Journal, batch: &Batch) -> Result<(), S
         .catalog
         .publish(&group)
         .inspect_err(|_| engine.monitor.abandoned(false))?;
+    engine.index_published(group.number(), append.location)?;
     engine.monitor.published(
         append.location,
         append.bytes,
